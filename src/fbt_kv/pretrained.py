@@ -1,0 +1,106 @@
+"""Pinned offline assets and strict loading of the original Llama weights."""
+
+import hashlib
+import json
+from pathlib import Path
+
+import torch
+from huggingface_hub import HfApi, snapshot_download
+from omegaconf import OmegaConf
+from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
+
+from .model import HybridFBT
+
+MODEL_ID = "HuggingFaceTB/SmolLM2-360M"
+EXPECTED = {
+    "model_type": "llama", "num_hidden_layers": 32, "hidden_size": 960,
+    "intermediate_size": 2560, "num_attention_heads": 15, "num_key_value_heads": 5,
+    "head_dim": 64, "vocab_size": 49152, "max_position_embeddings": 8192,
+    "rope_theta": 100000, "rope_scaling": None, "rope_interleaved": False,
+    "rms_norm_eps": 1e-5, "hidden_act": "silu", "attention_bias": False,
+    "attention_dropout": 0.0, "tie_word_embeddings": True, "bos_token_id": 0, "eos_token_id": 0,
+}
+PARAMETERS = {"E0": 361821120, "E1": 361821120, "E2": 365753308,
+              "E3": 365753308, "E4": 362066881}
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def prepare_model(path, revision, source=None):
+    if source:
+        import shutil
+        source = Path(source)
+        if not revision or len(revision) != 40:
+            raise ValueError("Provide the original 40-character HF commit for a local snapshot")
+        path.mkdir(parents=True, exist_ok=True)
+        for file in sorted(source.iterdir()):
+            if file.is_file() and (file.suffix in {".json", ".safetensors"} or file.name == "tokenizer.model"):
+                shutil.copyfile(file, path / file.name)
+    else:
+        revision = HfApi().model_info(MODEL_ID, revision=revision or "main").sha
+        snapshot_download(MODEL_ID, revision=revision, local_dir=path,
+                          allow_patterns=["*.json", "*.safetensors", "tokenizer.model"])
+    files = {f.name: digest(f) for f in sorted(path.iterdir()) if f.is_file() and f.name != "asset_manifest.json"}
+    if "config.json" not in files or "tokenizer.json" not in files or not any(
+        suffix.endswith(".safetensors") for suffix in files
+    ):
+        raise ValueError("Model snapshot is missing tokenizer, config or weights")
+    manifest = {"hf_id": MODEL_ID, "revision": revision, "sha256": files}
+    (path / "asset_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def asset_manifest(path):
+    manifest = json.loads((Path(path) / "asset_manifest.json").read_text())
+    if manifest["hf_id"] != MODEL_ID or len(manifest["revision"]) != 40:
+        raise ValueError("Use a pinned SmolLM2 base snapshot prepared with prepare_model")
+    return manifest
+
+
+def make_llama(cfg):
+    if cfg.tiny:
+        values = OmegaConf.to_container(cfg.tiny_llama, resolve=True)
+        return LlamaForCausalLM(LlamaConfig(**values, tie_word_embeddings=True,
+                                           attn_implementation="eager"))
+    path = Path(cfg.local_model_path)
+    manifest = asset_manifest(path)
+    if cfg.revision is not None and cfg.revision != manifest["revision"]:
+        raise ValueError("Configured pretrained revision differs from local snapshot")
+    model, info = AutoModelForCausalLM.from_pretrained(
+        path, local_files_only=True, trust_remote_code=False, use_safetensors=True,
+        torch_dtype=torch.float32, attn_implementation="eager", output_loading_info=True,
+    )
+    ignored_tied = {"lm_head.weight"} if model.lm_head.weight is model.model.embed_tokens.weight else set()
+    if set(info["missing_keys"]) - ignored_tied or any(
+        info.get(key) for key in ("unexpected_keys", "mismatched_keys", "error_msgs")
+    ):
+        raise ValueError(f"Unexpected pretrained key mapping: {info}")
+    for key, expected in EXPECTED.items():
+        actual = getattr(model.config, key, False if key == "rope_interleaved" else None)
+        if actual != expected:
+            raise ValueError(f"SmolLM2 config {key}={actual!r}; expected {expected!r}")
+    if sum(p.numel() for p in model.parameters()) != PARAMETERS["E0"]:
+        raise ValueError("Unexpected unique SmolLM2 parameter count")
+    return model
+
+
+def build_model(config, weights=None):
+    settings = OmegaConf.to_container(config.model, resolve=True)
+    for key in ("tiny", "tiny_llama", "local_model_path", "revision"):
+        del settings[key]
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(config.training.seed)
+        llama = make_llama(config.model)
+    model = HybridFBT(llama, seed=config.training.seed, **settings)
+    if weights is not None:
+        model.load_state_dict(weights, strict=True)
+        model.assert_tied()
+    if not config.model.tiny and sum(p.numel() for p in model.parameters()) != PARAMETERS[config.experiment.id]:
+        raise ValueError("Experiment does not match the specified parameter count")
+    return model

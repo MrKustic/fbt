@@ -1,0 +1,83 @@
+"""Hydra entry point for preparation, training, and inference."""
+
+from pathlib import Path
+
+import hydra
+from omegaconf import OmegaConf
+
+from .config import validate
+
+
+@hydra.main(version_base="1.3", config_path="conf", config_name="config")
+def main(config):
+    validate(config)
+    action = config.action
+    if action == "prepare_model":
+        from .pretrained import prepare_model
+        prepare_model(Path(config.model.local_model_path), config.model.revision, config.prepare.source)
+    elif action == "prepare_data":
+        from .data import prepare_data
+        prepare_data(config)
+    elif action == "train":
+        from .train import train
+        train(config)
+    elif action == "evaluate":
+        from .evaluate import evaluate
+        evaluate(config)
+    elif action == "benchmark":
+        from .benchmark import benchmark
+        benchmark(config)
+    elif action == "generate":
+        from transformers import AutoTokenizer
+        import torch
+        from .evaluate import greedy_ids, load_inference_model
+        model, _, device = load_inference_model(config)
+        tokenizer = AutoTokenizer.from_pretrained(config.model.local_model_path, local_files_only=True)
+        prompt = tokenizer.encode(config.inference.prompt, add_special_tokens=False, return_tensors="pt").to(device)
+        with torch.inference_mode():
+            result = greedy_ids(model, prompt, config.inference.generation_tokens,
+                                config.inference.mode, config.inference.k)
+        print(tokenizer.decode(result[0].tolist()))
+    elif action == "report":
+        from .report import make_report
+        make_report(Path(config.report_root), Path(config.out))
+    elif action == "smoke":
+        run_smoke(config)
+    else:
+        raise ValueError(f"Unknown action {action}")
+
+
+def run_smoke(config):
+    from .benchmark import benchmark
+    from .data import prepare_data
+    from .evaluate import evaluate
+    from .report import make_report
+    from .train import train
+
+    root = Path(config.out)
+    if not config.model.tiny or not config.data.tiny:
+        raise ValueError("Select --config-name smoke for the self-contained tiny pipeline")
+    if config.training.device == "cpu":
+        import torch
+        torch.set_num_threads(1)
+    prepare_data(config)
+    for experiment in ("E0", "E1", "E2", "E3", "E4"):
+        variant = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+        variant.experiment.id = experiment
+        variant.model.global_layers_1based = "all" if experiment == "E0" else [2, 4]
+        variant.model.feedback_mode = dict(E0="none", E1="none", E2="full", E3="far", E4="last_hidden")[experiment]
+        variant.out = str(root / experiment)
+        train(variant)
+        variant.inference.checkpoint = str(Path(variant.out) / "equal_tokens.pt")
+        variant.inference.mode = "exact"
+        evaluate(variant)
+        variant.inference.suite = "synthetic"
+        variant.inference.greedy_limit = 2
+        evaluate(variant)
+        variant.inference.mode = "parallel"
+        benchmark(variant)
+    make_report(root, root / "report")
+
+
+if __name__ == "__main__":
+    main()

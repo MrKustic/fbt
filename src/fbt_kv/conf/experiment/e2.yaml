@@ -1,0 +1,4 @@
+id: E2
+global_layers: [8,16,24,32]
+feedback: full
+wall_seconds: 43200

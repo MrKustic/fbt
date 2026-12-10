@@ -1,0 +1,107 @@
+defaults:
+  - experiment: e0
+  - _self_
+
+action: train
+out: runs/fbt
+report_root: runs/pilot
+model:
+  tiny: false
+  tiny_llama:
+    vocab_size: 128
+    hidden_size: 48
+    intermediate_size: 96
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    num_key_value_heads: 2
+    max_position_embeddings: 128
+    attention_dropout: 0.0
+  local_model_path: data/model
+  revision: null
+  global_layers_1based: ${experiment.global_layers}
+  local_window: 256
+  feedback_mode: ${experiment.feedback}
+  feedback_rank: 128
+  gate_init: 0.001
+  projection_init_std: 0.02
+  attention_backend: flash_attn2
+  far_backend: far_direct
+  checkpoint_layers: true
+  loss_chunk_size: 256
+
+training:
+  seed: 42
+  device: cuda
+  dtype: bf16
+  seq_len: 2048
+  global_batch_sequences: 16
+  micro_batch_sequences: 2
+  grad_passes: 1
+  fixed_k: null
+  k3_per_block: 1
+  lr_backbone: 0.00002
+  lr_feedback: 0.0003
+  adam_betas: [0.9, 0.95]
+  adam_eps: 1.0e-8
+  weight_decay: 0.1
+  warmup_fraction: 0.02
+  clip_grad_norm: 1.0
+  target_max_input_tokens: 100000000
+  target_input_tokens: null
+  pilot_plan: null
+  max_wall_seconds: ${experiment.wall_seconds}
+  save_margin_seconds: 180
+  checkpoint_fractions: [0.1, 0.25, 0.5, 0.75, 1.0]
+  log_interval: 1
+  resume: null
+  profile: false
+  profile_warmup_steps: 2
+  extend_to_time_cap: false
+
+data:
+  prepared_dir: data/prepared
+  seed: 1463
+  tiny: false
+  fineweb: null
+  fineweb_revision: null
+  pg19: null
+  pg19_revision: null
+  train_sequences: 48830
+  natural_per_length: 64
+  synthetic_per_bin: 8
+  distances: [128, 512, 1024, 1536]
+
+inference:
+  dtype: bf16
+  mode: exact
+  k: 1
+  eval_ks: [1, 2, 3, 4, 8]
+  lengths: [2048, 4096, 8192]
+  length: 2048
+  split: test
+  suite: natural
+  limit: 16
+  batch_size: 8
+  position_bin_size: 256
+  prompt_length: 1536
+  greedy_limit: 0
+  checkpoint: null
+  prompt: ''
+  generation_tokens: 32
+  bench_capacity: 2048
+  bench_decode_steps: 32
+  bench_warmups: 3
+  bench_repeats: 5
+
+prepare:
+  source: null
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
+  job_logging:
+    root:
+      handlers: [console]

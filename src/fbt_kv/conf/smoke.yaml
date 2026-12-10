@@ -1,0 +1,43 @@
+defaults:
+  - config
+  - override experiment: e3
+  - _self_
+
+action: smoke
+out: runs/smoke
+model:
+  tiny: true
+  global_layers_1based: [2, 4]
+  local_window: 4
+  feedback_rank: 8
+  attention_backend: dense
+  checkpoint_layers: false
+  loss_chunk_size: 16
+training:
+  device: cpu
+  dtype: fp32
+  seq_len: 24
+  global_batch_sequences: 4
+  micro_batch_sequences: 2
+  target_input_tokens: 192
+  max_wall_seconds: 300
+  save_margin_seconds: 0
+  fixed_k: 2
+data:
+  prepared_dir: runs/smoke/data
+  tiny: true
+  train_sequences: 20
+  natural_per_length: 4
+  synthetic_per_bin: 2
+  distances: [2, 6]
+inference:
+  dtype: fp32
+  lengths: [24, 32]
+  length: 24
+  batch_size: 2
+  limit: 4
+  bench_capacity: 24
+  bench_decode_steps: 4
+  bench_warmups: 1
+  bench_repeats: 2
+  position_bin_size: 8

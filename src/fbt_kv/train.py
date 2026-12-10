@@ -1,0 +1,390 @@
+"""Fixed globally indexed batches, G=1 training, durable checkpoints."""
+
+import json
+import math
+import os
+import platform
+import random
+import signal
+import subprocess
+import sys
+import time
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from omegaconf import OmegaConf
+from torch.nn.parallel import DistributedDataParallel
+
+from .config import save_config
+from .data import Corpus, append_jsonl, rank_ids, write_json
+from .pretrained import asset_manifest, build_model, digest
+
+
+def k_for_step(step, seed, mode, fixed=None, k3_per_block=1):
+    if mode == "none":
+        return 1
+    if fixed is not None:
+        return fixed
+    block, offset = divmod(step, 10)
+    long_passes = random.Random((seed << 32) + block).sample(range(10), k3_per_block)
+    return 3 if offset in long_passes else 2
+
+
+def seed_all(seed, device):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+
+def device_for(config):
+    if config.training.device == "cuda" and not os.getenv("SLURM_JOB_ID"):
+        raise RuntimeError("CUDA runs must be launched via Slurm (srun or sbatch)")
+    local_rank = int(os.getenv("LOCAL_RANK", "0"))
+    device = torch.device("cuda", local_rank) if config.training.device == "cuda" else torch.device("cpu")
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Slurm task has no visible compatible CUDA device")
+        torch.cuda.set_device(device)
+    return device
+
+
+def memory(device):
+    if device.type != "cuda":
+        return {"allocated_bytes": None, "reserved_bytes": None,
+                "peak_allocated_bytes": None, "peak_reserved_bytes": None}
+    return {"allocated_bytes": torch.cuda.memory_allocated(device),
+            "reserved_bytes": torch.cuda.memory_reserved(device),
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+
+
+def sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def optimizer_for(model, cfg, device):
+    groups = {}
+    for key, parameter in model.named_parameters():
+        label = "feedback" if key.startswith("feedback.") else "backbone"
+        decay = parameter.ndim >= 2
+        groups.setdefault((label, decay), []).append(parameter)
+    options = [
+        {"params": parameters, "lr": cfg[f"lr_{label}"], "label": label,
+         "weight_decay": cfg.weight_decay if decay else 0.0}
+        for (label, decay), parameters in groups.items()
+    ]
+    return torch.optim.AdamW(options, betas=tuple(cfg.adam_betas), eps=cfg.adam_eps,
+                             fused=device.type == "cuda")
+
+
+def atomic_save(payload, path):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as stream:
+        torch.save(payload, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def _rng(device):
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None}
+
+
+def _restore_rng(rng, device):
+    random.setstate(rng["python"])
+    np.random.set_state(rng["numpy"])
+    torch.set_rng_state(rng["torch"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(rng["cuda"], device)
+
+
+def _store_snapshot(out, state, meta, config, tag, base_snapshot=None):
+    target = out / f"{tag}.pt"
+    if base_snapshot:
+        link = target.with_suffix(".pt.tmp")
+        link.unlink(missing_ok=True)
+        os.link(base_snapshot, link)
+        link.replace(target)
+    else:
+        export_dtype = torch.bfloat16 if config.inference.dtype == "bf16" else None
+        weights, storages = {}, {}
+        for name, tensor in state.items():
+            key = (tensor.device, tensor.data_ptr(), tensor.shape, tensor.stride())
+            if key not in storages:
+                storages[key] = tensor.detach().to(device="cpu", dtype=export_dtype if tensor.is_floating_point() else None)
+            weights[name] = storages[key]
+        atomic_save({"weights": weights, "meta": meta,
+                     "config": OmegaConf.to_container(config, resolve=True)}, target)
+    return target
+
+
+def _environment(device):
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    from importlib.metadata import PackageNotFoundError, version
+    versions = {}
+    for name in ("torch", "transformers", "flash-attn", "hydra-core", "numpy", "huggingface-hub"):
+        try:
+            versions[name] = version(name)
+        except PackageNotFoundError:
+            versions[name] = None
+    gpu_info = None
+    if device.type == "cuda":
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, check=False,
+        )
+        gpu_info = result.stdout.strip().splitlines()
+    return {"git": commit.stdout.strip(), "command": sys.argv, "python": platform.python_version(),
+            "platform": platform.platform(), "torch_cuda": torch.version.cuda, "versions": versions,
+            "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            "gpu_info": gpu_info, "nccl": {k: v for k, v in os.environ.items() if k.startswith("NCCL_")},
+            "slurm_job_id": os.getenv("SLURM_JOB_ID")}
+
+
+def _training_target(config, corpus, manifest_hash, revision, world):
+    cfg = config.training
+    batch_tokens = corpus.length * cfg.global_batch_sequences
+    target = cfg.target_input_tokens
+    plan = None
+    if cfg.pilot_plan:
+        plan = json.loads(Path(cfg.pilot_plan).read_text())
+        target = plan["target_input_tokens"]
+        profile = plan["profiles"][config.experiment.id]
+        expected = {"world_size": world, "micro_batch_sequences": cfg.micro_batch_sequences,
+                    "attention_backend": config.model.attention_backend, "far_backend": config.model.far_backend,
+                    "manifest_sha256": manifest_hash, "revision": revision, "seed": cfg.seed,
+                    "global_batch_sequences": cfg.global_batch_sequences, "seq_len": cfg.seq_len,
+                    "dtype": cfg.dtype, "k3_per_block": cfg.k3_per_block,
+                    "checkpoint_layers": config.model.checkpoint_layers,
+                    "loss_chunk_size": config.model.loss_chunk_size}
+        differences = {k: (profile.get(k), v) for k, v in expected.items() if profile.get(k) != v}
+        if differences or cfg.fixed_k is not None:
+            raise ValueError(f"Run differs from calibrated pilot settings: {differences}")
+    elif not (config.model.tiny or cfg.profile or config.action == "smoke"):
+        raise ValueError("Main training requires training.pilot_plan from the matched preflight")
+    if not target or target % batch_tokens or target > min(cfg.target_max_input_tokens, len(corpus) * corpus.length):
+        raise ValueError("Target must be a positive whole number of global batches within the common corpus and cap")
+    total_steps = target // batch_tokens
+    warmup = max(1, math.ceil(total_steps * cfg.warmup_fraction))
+    if plan and plan["warmup_steps"] != warmup:
+        raise ValueError("Warmup differs from calibrated pilot")
+    return total_steps, warmup, batch_tokens
+
+
+def train(config, *, stop_after_steps=None):
+    cfg = config.training
+    out = Path(config.out)
+    device = device_for(config)
+    world = int(os.getenv("WORLD_SIZE", "1"))
+    rank = int(os.getenv("RANK", "0"))
+    if world > 1:
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    interrupts = [False]
+    previous = {sig: signal.signal(sig, lambda *_: interrupts.__setitem__(0, True))
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1)}
+    try:
+        return _train(config, device, world, rank, out, interrupts, stop_after_steps)
+    except BaseException as exc:
+        if rank == 0:
+            out.mkdir(parents=True, exist_ok=True)
+            import traceback
+            write_json(out / "status.json", {"status": "error", "reason": str(exc),
+                                              "traceback": traceback.format_exc()})
+        raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _train(config, device, world, rank, out, interrupts, stop_after_steps):
+    start_time = time.monotonic()
+    cfg = config.training
+    exp = config.experiment.id
+    seed_all(cfg.seed, device)
+    corpus = Corpus(config.data.prepared_dir)
+    manifest_hash = digest(corpus.manifest_path)
+    assets = {"revision": "tiny-random"} if config.model.tiny else asset_manifest(config.model.local_model_path)
+    if corpus.length != cfg.seq_len or (not config.model.tiny and corpus.tokenizer_revision != assets["revision"]):
+        raise ValueError("Training sequence length or tokenizer revision differs from the prepared data")
+    total_steps, warmup, batch_tokens = _training_target(config, corpus, manifest_hash, assets["revision"], world)
+    ids_args = (cfg.global_batch_sequences, cfg.micro_batch_sequences, world, rank)
+    rank_ids(0, *ids_args)
+    signature = {"model": OmegaConf.to_container(config.model, resolve=True),
+                 "seed": cfg.seed, "world_size": world, "manifest_sha256": manifest_hash,
+                 "revision": assets["revision"], "target_steps": total_steps,
+                 "optimizer": {name: OmegaConf.to_container(cfg, resolve=True)[name] for name in (
+                     "dtype", "lr_backbone", "lr_feedback", "adam_betas", "adam_eps", "weight_decay",
+                     "clip_grad_norm", "global_batch_sequences", "micro_batch_sequences",
+                     "fixed_k", "k3_per_block")}, "warmup": warmup}
+    resume = torch.load(cfg.resume, map_location="cpu", weights_only=False) if cfg.resume else None
+    if resume and resume["signature"] != signature:
+        raise ValueError("Resume must use the same resolved model, optimizer, data, schedule and world size")
+    model = build_model(config, weights=resume["weights"] if resume else None).to(device)
+    model.train()
+    optimizer = optimizer_for(model, cfg, device)
+    schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda i: min(1.0, (i + 1) / warmup))
+    step, forward_tokens, seen_targets, prior_elapsed = 0, 0, 0, 0
+    mix_counts = Counter()
+    if resume:
+        optimizer.load_state_dict(resume["optimizer"])
+        schedule.load_state_dict(resume["scheduler"])
+        step = resume["step"]
+        forward_tokens, seen_targets = resume["forward_tokens"], resume["seen_targets"]
+        prior_elapsed = resume["elapsed"]
+        mix_counts.update(resume["source_counts"])
+        _restore_rng(resume["rng"][rank], device)
+    del resume
+    wrapped = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None,
+                                      broadcast_buffers=False) if world > 1 else model
+    if rank == 0:
+        if (out / "metrics.jsonl").exists() and not cfg.resume:
+            raise FileExistsError("Use a new run directory or provide training.resume")
+        out.mkdir(parents=True, exist_ok=True)
+        save_config(config, out / "config.yaml")
+        write_json(out / "environment.json", {**_environment(device), "pretrained": assets,
+                                               "train_manifest_sha256": manifest_hash})
+        write_json(out / "status.json", {"status": "running", "optimizer_step": step})
+
+    checkpoint_steps = {max(1, math.ceil(total_steps * frac)) for frac in cfg.checkpoint_fractions} | {total_steps}
+    limit = min(len(corpus) // cfg.global_batch_sequences, cfg.target_max_input_tokens // batch_tokens)
+    if not cfg.extend_to_time_cap or cfg.profile:
+        limit = total_steps
+    if stop_after_steps is not None:
+        limit = min(limit, stop_after_steps)
+    saved_step = -1
+    profile_rows = []
+    reason = "target_reached"
+
+    def save_checkpoint(tag=None):
+        nonlocal saved_step
+        elapsed = prior_elapsed + time.monotonic() - start_time
+        rngs = [_rng(device)]
+        if world > 1:
+            gathered = [None] * world
+            dist.all_gather_object(gathered, rngs[0])
+            rngs = gathered
+        if rank == 0:
+            weights = model.state_dict()
+            meta = {"experiment": exp, "step": step, "input_tokens_seen": step * batch_tokens,
+                    "seed": cfg.seed, "target_input_tokens": total_steps * batch_tokens,
+                    "train_manifest_sha256": manifest_hash, "revision": assets["revision"],
+                    "parameter_count": sum(p.numel() for p in model.parameters()),
+                    "elapsed_seconds": elapsed, "gpu_hours": elapsed * world / 3600 if device.type == "cuda" else 0,
+                    "world_size": world, "source_counts": dict(mix_counts)}
+            if tag:
+                path = _store_snapshot(out, weights, meta, config, f"step_{step:06d}")
+                if tag in {"equal_tokens", "time_cap"}:
+                    _store_snapshot(out, weights, meta, config, tag, path)
+            atomic_save({"weights": weights, "optimizer": optimizer.state_dict(), "scheduler": schedule.state_dict(),
+                         "step": step, "forward_tokens": forward_tokens, "seen_targets": seen_targets,
+                         "elapsed": elapsed, "source_counts": dict(mix_counts), "signature": signature,
+                         "rng": rngs}, out / "resume.pt")
+        if world > 1:
+            dist.barrier()
+        saved_step = step
+
+    while step < limit:
+        deadline = time.monotonic() - start_time >= cfg.max_wall_seconds - cfg.save_margin_seconds
+        stop = torch.tensor([int(interrupts[0]), int(deadline)], device=device)
+        if world > 1:
+            dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+        interrupted, timed_out = stop.tolist()
+        if interrupted or timed_out:
+            reason = "signal" if interrupted else "wall_budget"
+            break
+
+        microbatches = rank_ids(step, *ids_args)
+        k = k_for_step(step, cfg.seed, model.mode, cfg.fixed_k, cfg.k3_per_block)
+        optimizer.zero_grad(set_to_none=True)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        tick = time.monotonic()
+        lr = {group["label"]: group["lr"] for group in optimizer.param_groups}
+        totals = torch.zeros(7, dtype=torch.float64, device=device)
+        for j, indices in enumerate(microbatches):
+            inputs, labels, mask, meta = corpus.batch(indices, device)
+            synth = torch.tensor([m["source"] == "synthetic" for m in meta], device=device)
+            context = wrapped.no_sync() if world > 1 and j + 1 < len(microbatches) else nullcontext()
+            with context, torch.autocast(device.type, torch.bfloat16, enabled=cfg.dtype == "bf16"):
+                loss, nll = wrapped(inputs, labels, mask, K=k)
+                (loss / len(microbatches)).backward()
+            counts = mask.sum(dim=1)
+            row_nll = (nll * mask).sum(dim=1)
+            totals += torch.stack((loss.detach() * len(indices), (row_nll * ~synth).sum(), (counts * ~synth).sum(),
+                                   (row_nll * synth).sum(), (counts * synth).sum(), (~synth).sum(), synth.sum()))
+        grad = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip_grad_norm, error_if_nonfinite=True)
+        optimizer.step()
+        schedule.step()
+        if world > 1:
+            dist.all_reduce(totals)
+        sync(device)
+        duration = time.monotonic() - tick
+        step += 1
+        objective, natural_nll, natural_n, synth_nll, synth_n, nat_seq, synth_seq = totals.tolist()
+        seen_targets += int(natural_n + synth_n)
+        forward_tokens += k * batch_tokens
+        first = (step - 1) * cfg.global_batch_sequences
+        last = step * cfg.global_batch_sequences
+        mix_counts.update(row["source"] for row in corpus.metadata[first:last])
+        elapsed = prior_elapsed + time.monotonic() - start_time
+        gates = [p.detach() for p in model.feedback.gates.values()]
+        if rank == 0 and (step % cfg.log_interval == 0 or cfg.profile):
+            gate_values = torch.stack(gates).cpu().tolist() if gates else []
+            row = {
+                "experiment": exp, "seed": cfg.seed, "optimizer_step": step, "K": k,
+                "input_tokens_seen": step * batch_tokens, "supervised_target_tokens_seen": seen_targets,
+                "forward_token_evaluations": forward_tokens, "loss": objective / cfg.global_batch_sequences,
+                "natural_nll": natural_nll / natural_n if natural_n else None, "natural_targets": int(natural_n),
+                "synthetic_nll": synth_nll / synth_n if synth_n else None, "synthetic_targets": int(synth_n),
+                "natural_sequences": int(nat_seq), "synthetic_sequences": int(synth_seq),
+                "lr_backbone": lr["backbone"], "lr_feedback": lr.get("feedback"), "grad_norm": float(grad),
+                "step_seconds": duration, "input_tokens_per_second": batch_tokens / duration,
+                "wall_seconds": elapsed, "gpu_hours": elapsed * world / 3600 if device.type == "cuda" else 0,
+                "target_input_tokens": total_steps * batch_tokens, "source_counts": dict(mix_counts),
+                "sample_index_start": first, "next_sample_index": last,
+                "gates": dict(zip(model.feedback.gates.keys(), gate_values)), **memory(device),
+            }
+            append_jsonl(out / "metrics.jsonl", row)
+            if cfg.profile and step > cfg.profile_warmup_steps:
+                profile_rows.append(row)
+        if not cfg.profile and step in checkpoint_steps:
+            save_checkpoint("equal_tokens" if step == total_steps else "common_step")
+
+    if step < total_steps and reason == "target_reached":
+        reason = "requested_step_boundary"
+    if not cfg.profile and step != saved_step:
+        save_checkpoint("time_cap" if step else None)
+    if rank == 0:
+        status = {"status": "success" if step >= total_steps else "partial", "reason": reason,
+                  "optimizer_step": step, "input_tokens_seen": step * batch_tokens,
+                  "target_input_tokens": total_steps * batch_tokens,
+                  "elapsed_seconds": prior_elapsed + time.monotonic() - start_time,
+                  "checkpoint": str(out / "resume.pt") if not cfg.profile else None}
+        write_json(out / "status.json", status)
+        if cfg.profile:
+            for_k = {k: [r["step_seconds"] for r in profile_rows if r["K"] == k] for k in (1, 2, 3)}
+            write_json(out / "profile.json", {
+                "experiment": exp, "world_size": world, "micro_batch_sequences": cfg.micro_batch_sequences,
+                "global_batch_sequences": cfg.global_batch_sequences, "seq_len": cfg.seq_len,
+                "dtype": cfg.dtype, "k3_per_block": cfg.k3_per_block,
+                "checkpoint_layers": config.model.checkpoint_layers, "loss_chunk_size": config.model.loss_chunk_size,
+                "attention_backend": config.model.attention_backend, "far_backend": config.model.far_backend,
+                "seed": cfg.seed, "manifest_sha256": manifest_hash, "revision": assets["revision"],
+                "batch_tokens": batch_tokens, "available_tokens": len(corpus) * corpus.length,
+                "step_seconds_by_k": {k: sum(v) / len(v) for k, v in for_k.items() if v},
+                "samples_by_k": {k: len(v) for k, v in for_k.items()},
+                "peak_allocated_bytes": max((row["peak_allocated_bytes"] or 0 for row in profile_rows), default=0),
+                "device": str(device), "status": status["status"],
+            })
+        return status

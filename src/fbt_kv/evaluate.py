@@ -1,0 +1,196 @@
+"""Exact teacher-forced replay and explicitly labeled K-pass evaluation."""
+
+import math
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import torch
+from omegaconf import OmegaConf
+
+from .data import Corpus, append_jsonl, write_json
+from .model import token_nll
+from .pretrained import asset_manifest, build_model, digest
+from .train import device_for, sync
+
+
+def load_inference_model(config):
+    device = device_for(config)
+    checkpoint = config.inference.checkpoint
+    if checkpoint:
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        architecture = OmegaConf.create(payload["config"])
+        # A relocated snapshot or explicit backend is allowed for evaluation and logged.
+        architecture.model.local_model_path = config.model.local_model_path
+        architecture.model.attention_backend = config.model.attention_backend
+        architecture.model.far_backend = config.model.far_backend
+        if not architecture.model.tiny:
+            manifest = asset_manifest(architecture.model.local_model_path)
+            if manifest["revision"] != payload["meta"]["revision"]:
+                raise ValueError("Evaluation requires the same pretrained snapshot used for training")
+        model = build_model(architecture, payload["weights"])
+        meta = {**payload["meta"], "checkpoint": Path(checkpoint).stem,
+                "checkpoint_path": str(checkpoint)}
+    else:
+        model = build_model(config)
+        meta = {"experiment": config.experiment.id, "checkpoint": "base", "step": 0,
+                "input_tokens_seen": 0, "seed": config.training.seed,
+                "revision": "tiny-random" if config.model.tiny else asset_manifest(config.model.local_model_path)["revision"],
+                "parameter_count": sum(p.numel() for p in model.parameters())}
+    dtype = torch.bfloat16 if config.inference.dtype == "bf16" else torch.float32
+    return model.to(device=device, dtype=dtype).eval(), meta, device
+
+
+@torch.inference_mode()
+def score_batch(model, inputs, labels, score_start, score_end, mode, k, prompt_length):
+    nll = torch.zeros_like(labels, dtype=torch.float32)
+    correct = torch.zeros_like(labels, dtype=torch.bool)
+    if mode == "parallel":
+        hidden = model.parallel_forward(inputs, K=k, collect_logits=False).hidden
+        for start in range(score_start, score_end, model.loss_chunk_size):
+            end = min(start + model.loss_chunk_size, score_end)
+            logits = model.logits(hidden[:, start:end])
+            nll[:, start:end] = token_nll(logits, labels[:, start:end])
+            correct[:, start:end] = logits.argmax(dim=-1).eq(labels[:, start:end])
+    else:
+        if mode == "approx":
+            if not 1 <= prompt_length < score_end:
+                raise ValueError("Approximate prefill needs a prefix shorter than the scored sequence")
+            logits, state = model.prefill_parallel(inputs[:, :prompt_length], k, inputs.size(1))
+            start = prompt_length - 1
+        elif mode == "exact":
+            start = 0
+            state = model.init_decode_state(inputs.size(0), inputs.size(1))
+        else:
+            raise ValueError("Evaluation mode must be exact, parallel, approx or grid")
+        for t in range(start, score_end):
+            wanted = score_start <= t
+            if mode != "approx" or t != start:
+                logits, state = model.decode_step(inputs[:, t:t + 1], state, return_logits=wanted)
+            if wanted:
+                nll[:, t] = token_nll(logits, labels[:, t])
+                correct[:, t] = logits.argmax(dim=-1).eq(labels[:, t])
+    return nll, correct
+
+
+@torch.inference_mode()
+def greedy_ids(model, prompt, steps, mode="exact", k=1):
+    capacity = prompt.size(1) + steps - 1
+    if mode == "exact":
+        logits, state = model.prefill_exact(prompt, capacity)
+    else:
+        logits, state = model.prefill_parallel(prompt, k, capacity)
+    generated = []
+    for i in range(steps):
+        token = logits.argmax(dim=-1, keepdim=True)
+        generated.append(token)
+        if i + 1 < steps:
+            logits, state = model.decode_step(token, state)
+    return torch.cat(generated, dim=1)
+
+
+def _greedy_score(model, input_ids, meta, max_count):
+    # Fixed length per example includes the answer delimiter in the expected IDs.
+    groups = defaultdict(list)
+    for i, row in enumerate(meta[:max_count]):
+        groups[(row["answer_start"], row["answer_end"])].append(i)
+    results = {}
+    for (start, end), ids in groups.items():
+        expected = torch.tensor([meta[i]["answer_ids"] for i in ids], device=input_ids.device)
+        generated = greedy_ids(model, input_ids[ids, :start], end - start)
+        results.update(zip(ids, generated.eq(expected).all(dim=1).tolist()))
+    return results
+
+
+def _aggregate(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row["source"], row.get("task"), row.get("distance"))].append(row)
+        if row["source"] != "synthetic":
+            groups[("pooled_natural", None, None)].append(row)
+    for (source, task, distance), group in groups.items():
+        count = sum(row["n_targets"] for row in group)
+        nll = sum(row["nll_sum"] for row in group)
+        correct = sum(row["sequence_correct"] for row in group)
+        greedy = [row["greedy_correct"] for row in group if row["greedy_correct"] is not None]
+        yield {"source": source, "task": task, "distance": distance, "n_examples": len(group),
+               "n_targets": count, "nll_sum": nll, "nll": nll / count,
+               "ppl": math.exp(nll / count), "correct_sequences": correct, "sequence_accuracy": correct / len(group),
+               "correct_tokens": sum(row["tokens_correct"] for row in group),
+               "greedy_n": len(greedy), "greedy_correct": sum(greedy),
+               "greedy_accuracy": sum(greedy) / len(greedy) if greedy else None}
+
+
+def evaluate(config):
+    output = Path(config.out)
+    output.mkdir(parents=True, exist_ok=True)
+    model, meta, device = load_inference_model(config)
+    cfg = config.inference
+    corpus = Corpus(config.data.prepared_dir, cfg.split, cfg.suite, cfg.length)
+    if not model.config.max_position_embeddings >= cfg.length:
+        raise ValueError("Evaluation length exceeds model context")
+    if meta["revision"] not in (corpus.tokenizer_revision, "tiny-random"):
+        raise ValueError("Evaluation tokenizer revision differs from model assets")
+    modes = [("parallel", k) for k in cfg.eval_ks] if cfg.mode == "grid" else [(cfg.mode, cfg.k)]
+    if cfg.mode == "grid" and model.mode == "none":
+        modes = [("parallel", 1)]
+    limit = min(cfg.limit, len(corpus))
+    if limit < 1 or min(cfg.batch_size, cfg.position_bin_size) < 1:
+        raise ValueError("Evaluation selection, batch and position bins must be nonempty")
+    for mode, requested_k in modes:
+        k = None if mode == "exact" else model.effective_k(requested_k)
+        method = {"exact": "exact", "parallel": "parallel_K", "approx": "approx_prefill_K_then_replay"}[mode]
+        context = {
+            **meta, "eval_manifest_sha256": digest(corpus.manifest_path),
+            "split": cfg.split, "suite": cfg.suite, "length": cfg.length, "mode": method, "K": k,
+            "prompt_length": cfg.prompt_length if mode == "approx" else None,
+            "backend": model.attention.backend, "far_backend": model.attention.far_method,
+            "dtype": cfg.dtype, "requested_examples": limit,
+        }
+        sync(device)
+        tick = time.monotonic()
+        results = []
+        for offset in range(0, limit, cfg.batch_size):
+            indices = list(range(offset, min(offset + cfg.batch_size, limit)))
+            ids, labels, mask, rows = corpus.batch(indices, device)
+            start, end = 0, cfg.length
+            if cfg.suite == "synthetic":
+                start = min(row["answer_start"] - 1 for row in rows)
+                end = max(row["answer_end"] - 1 for row in rows)
+            if mode == "approx":
+                start = max(start, cfg.prompt_length - 1)
+                mask[:, :start] = False
+            if start >= end:
+                raise ValueError("Evaluation prefix leaves no scoreable targets")
+            nll, correct = score_batch(model, ids, labels, start, end, mode, k or 1, cfg.prompt_length)
+            per_seq = torch.stack(((nll * mask).sum(dim=1), mask.sum(dim=1),
+                                   (correct & mask).sum(dim=1)), dim=-1).tolist()
+            greedy = {}
+            if cfg.suite == "synthetic" and mode == "exact" and offset < cfg.greedy_limit:
+                greedy = _greedy_score(model, ids, rows, cfg.greedy_limit - offset)
+            bins = {}
+            if cfg.suite == "natural":
+                for pos in range(0, cfg.length, cfg.position_bin_size):
+                    region = slice(pos, pos + cfg.position_bin_size)
+                    stats = torch.stack(((nll[:, region] * mask[:, region]).sum(dim=1),
+                                         mask[:, region].sum(dim=1)), dim=-1)
+                    bins[str(pos)] = stats.tolist()
+            for i, (row, stats) in enumerate(zip(rows, per_seq)):
+                total, count, hits = stats
+                if count <= 0:
+                    raise ValueError("Evaluation example has no supervised targets after prefix")
+                result = {
+                    **context, "sample_id": row["sample_id"], "doc_id": row.get("doc_id"),
+                    "source": row["source"], "task": row.get("task"), "distance": row.get("distance"),
+                    "nll_sum": total, "n_targets": int(count), "tokens_correct": int(hits),
+                    "sequence_correct": hits == count, "greedy_correct": greedy.get(i),
+                    "position_bins": {pos: values[i] for pos, values in bins.items()},
+                }
+                results.append(result)
+                append_jsonl(output / "eval_examples.jsonl", result)
+        sync(device)
+        elapsed = time.monotonic() - tick
+        for row in _aggregate(results):
+            append_jsonl(output / "eval_results.jsonl", {**context, **row, "elapsed_seconds": elapsed,
+                                                          "status": "success"})
+    write_json(output / "eval_status.json", {"status": "success", "mode": cfg.mode, "n_examples": limit})

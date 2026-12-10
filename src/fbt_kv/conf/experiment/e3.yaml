@@ -1,0 +1,4 @@
+id: E3
+global_layers: [8,16,24,32]
+feedback: far
+wall_seconds: 43200

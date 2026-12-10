@@ -1,0 +1,4 @@
+id: E4
+global_layers: [8,16,24,32]
+feedback: last_hidden
+wall_seconds: 10800
