@@ -1,5 +1,6 @@
 """Exact teacher-forced replay and explicitly labeled K-pass evaluation."""
 
+import json
 import math
 import time
 from collections import defaultdict
@@ -54,7 +55,7 @@ def score_batch(model, inputs, labels, score_start, score_end, mode, k, prompt_l
             correct[:, start:end] = logits.argmax(dim=-1).eq(labels[:, start:end])
     else:
         if mode == "approx":
-            if not 1 <= prompt_length < score_end:
+            if not 1 <= prompt_length <= score_end:
                 raise ValueError("Approximate prefill needs a prefix shorter than the scored sequence")
             logits, state = model.prefill_parallel(inputs[:, :prompt_length], k, inputs.size(1))
             start = prompt_length - 1
@@ -126,6 +127,17 @@ def _aggregate(rows):
 def evaluate(config):
     output = Path(config.out)
     output.mkdir(parents=True, exist_ok=True)
+    status = output / "eval_status.json"
+    write_json(status, {"status": "running", "mode": config.inference.mode, "completed_examples": 0})
+    try:
+        _evaluate(config, output, status)
+    except Exception as exc:
+        previous = json.loads(status.read_text())
+        write_json(status, {**previous, "status": "error", "reason": str(exc)})
+        raise
+
+
+def _evaluate(config, output, status):
     model, meta, device = load_inference_model(config)
     cfg = config.inference
     corpus = Corpus(config.data.prepared_dir, cfg.split, cfg.suite, cfg.length)
@@ -137,8 +149,15 @@ def evaluate(config):
     if cfg.mode == "grid" and model.mode == "none":
         modes = [("parallel", 1)]
     limit = min(cfg.limit, len(corpus))
-    if limit < 1 or min(cfg.batch_size, cfg.position_bin_size) < 1:
+    if not 0 <= cfg.offset < limit or min(cfg.batch_size, cfg.position_bin_size) < 1:
         raise ValueError("Evaluation selection, batch and position bins must be nonempty")
+    continuation_end = None
+    if cfg.mode == "approx":
+        available = cfg.length - cfg.prompt_length + (cfg.suite == "synthetic")
+        count = available if cfg.continuation_tokens is None else cfg.continuation_tokens
+        if not 1 <= cfg.prompt_length < cfg.length or not 1 <= count <= available:
+            raise ValueError("Approximate prefill needs a positive continuation inside the context")
+        continuation_end = cfg.prompt_length - 1 + count
     for mode, requested_k in modes:
         k = None if mode == "exact" else model.effective_k(requested_k)
         method = {"exact": "exact", "parallel": "parallel_K", "approx": "approx_prefill_K_then_replay"}[mode]
@@ -146,13 +165,15 @@ def evaluate(config):
             **meta, "eval_manifest_sha256": digest(corpus.manifest_path),
             "split": cfg.split, "suite": cfg.suite, "length": cfg.length, "mode": method, "K": k,
             "prompt_length": cfg.prompt_length if mode == "approx" else None,
+            "continuation_tokens": continuation_end - cfg.prompt_length + 1 if mode == "approx" else None,
             "backend": model.attention.backend, "far_backend": model.attention.far_method,
-            "dtype": cfg.dtype, "requested_examples": limit,
+            "dtype": cfg.dtype, "requested_examples": limit - cfg.offset,
+            "selection_start": cfg.offset, "selection_stop": limit,
         }
         sync(device)
         tick = time.monotonic()
         results = []
-        for offset in range(0, limit, cfg.batch_size):
+        for offset in range(cfg.offset, limit, cfg.batch_size):
             indices = list(range(offset, min(offset + cfg.batch_size, limit)))
             ids, labels, mask, rows = corpus.batch(indices, device)
             start, end = 0, cfg.length
@@ -160,8 +181,12 @@ def evaluate(config):
                 start = min(row["answer_start"] - 1 for row in rows)
                 end = max(row["answer_end"] - 1 for row in rows)
             if mode == "approx":
+                if cfg.suite == "synthetic" and (cfg.prompt_length - 1 > start or continuation_end < end):
+                    raise ValueError("Synthetic continuation must include the complete answer and delimiter")
                 start = max(start, cfg.prompt_length - 1)
+                end = min(end, continuation_end)
                 mask[:, :start] = False
+                mask[:, end:] = False
             if start >= end:
                 raise ValueError("Evaluation prefix leaves no scoreable targets")
             nll, correct = score_batch(model, ids, labels, start, end, mode, k or 1, cfg.prompt_length)
@@ -190,9 +215,12 @@ def evaluate(config):
                 }
                 results.append(result)
                 append_jsonl(output / "eval_examples.jsonl", result)
+            write_json(status, {"status": "running", "mode": method, "K": k,
+                                "completed_examples": len(results), "requested_examples": limit - cfg.offset})
         sync(device)
         elapsed = time.monotonic() - tick
         for row in _aggregate(results):
             append_jsonl(output / "eval_results.jsonl", {**context, **row, "elapsed_seconds": elapsed,
                                                           "status": "success"})
-    write_json(output / "eval_status.json", {"status": "success", "mode": cfg.mode, "n_examples": limit})
+    write_json(status, {"status": "success", "mode": cfg.mode, "completed_examples": limit - cfg.offset,
+                        "requested_examples": limit - cfg.offset, "modes_completed": len(modes)})

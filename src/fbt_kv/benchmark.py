@@ -13,7 +13,10 @@ from .train import memory, sync
 
 @torch.inference_mode()
 def benchmark(config):
+    cold_start = time.perf_counter()
     model, meta, device = load_inference_model(config)
+    sync(device)
+    setup_seconds = time.perf_counter() - cold_start
     cfg = config.inference
     out = Path(config.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -21,7 +24,8 @@ def benchmark(config):
     prompt = capacity - cfg.bench_decode_steps
     if not 1 <= prompt <= capacity <= model.config.max_position_embeddings:
         raise ValueError("Benchmark prompt and decode must fit in the requested model context")
-    if cfg.mode not in {"exact", "parallel"} or cfg.bench_repeats < 1 or cfg.batch_size < 1:
+    if (cfg.mode not in {"exact", "parallel"} or cfg.bench_repeats < 1 or cfg.batch_size < 1
+            or cfg.bench_warmups < 0 or cfg.bench_decode_steps < 1):
         raise ValueError("Benchmark mode is exact or parallel with positive repeats and batch")
     repeat = cfg.bench_repeats
     warmup = cfg.bench_warmups
@@ -32,10 +36,16 @@ def benchmark(config):
            "prefill": "exact" if cfg.mode == "exact" else "parallel_K",
            "dtype": cfg.dtype, "backend": model.attention.backend, "far_backend": model.attention.far_method,
            "warmups": warmup, "repeats": repeat, "decode_steps": cfg.bench_decode_steps,
+           "model_setup_seconds": setup_seconds,
+           "prefill_timing": "cuda_events" if device.type == "cuda" else "wall_clock",
            "ttft_definition": "GPU token IDs through prefill and first argmax; excludes tokenization and transfer",
            "model_parameter_bytes": sum(p.numel() * p.element_size() for p in model.parameters()),
            "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"}
     measurements = []
+    event_start = event_prefill = None
+    if device.type == "cuda":
+        event_start = torch.cuda.Event(enable_timing=True)
+        event_prefill = torch.cuda.Event(enable_timing=True)
     try:
         g = torch.Generator(device="cpu").manual_seed(config.training.seed)
         ids = torch.randint(model.config.vocab_size, (batch, capacity), generator=g).to(device)
@@ -45,16 +55,21 @@ def benchmark(config):
                 torch.cuda.reset_peak_memory_stats(device)
             baseline = memory(device)
             start = time.perf_counter()
+            if event_start is not None:
+                event_start.record()
             if cfg.mode == "exact":
                 logits, state = model.prefill_exact(ids[:, :prompt], capacity)
             else:
                 logits, state = model.prefill_parallel(ids[:, :prompt], k, capacity)
-            sync(device)
+            if event_prefill is not None:
+                event_prefill.record()
             latency = time.perf_counter() - start
+            prefill_memory = memory(device)
             first_token = logits.argmax(dim=-1)
             sync(device)
             ttft = time.perf_counter() - start
-            prefill_memory = memory(device)
+            if event_prefill is not None:
+                latency = event_start.elapsed_time(event_prefill) / 1000
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             decode_start = time.perf_counter()

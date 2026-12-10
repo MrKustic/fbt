@@ -10,7 +10,7 @@ from .pretrained import PARAMETERS
 
 EXPERIMENTS = tuple(PARAMETERS)
 COMPATIBILITY = ("seed", "input_tokens_seen", "revision", "eval_manifest_sha256", "split", "suite",
-                 "length", "backend", "far_backend", "dtype", "train_manifest_sha256")
+                 "length", "backend", "far_backend", "dtype", "train_manifest_sha256", "comparison_signature")
 
 
 def _rows(root, filename):
@@ -33,7 +33,13 @@ def _compatible(row):
     return tuple(row.get(field) for field in COMPATIBILITY)
 
 
+def _checkpoint_id(row):
+    return row.get("checkpoint_id") or (str(Path(row.get("checkpoint_path", "")).parent), row.get("step"))
+
+
 def _by_sample(rows):
+    if len({_checkpoint_id(row) for row in rows}) > 1:
+        return {}
     return {row["sample_id"]: row for row in rows}
 
 
@@ -45,15 +51,16 @@ def _position_rows(examples):
     groups = defaultdict(lambda: defaultdict(dict))
     for row in examples:
         key = (row["experiment"], row["mode"], row["K"], row["source"], row["prompt_length"],
-               _compatible(row))
+               row.get("continuation_tokens"), _checkpoint_id(row), _compatible(row))
         for position, (nll, n) in row["position_bins"].items():
             if n:
                 groups[key][position][row["sample_id"]] = (nll, n)
-    for (exp, mode, k, source, prompt, metadata), bins in groups.items():
+    for (exp, mode, k, source, prompt, continuation, checkpoint, metadata), bins in groups.items():
         for position, samples in sorted(bins.items(), key=lambda row: int(row[0])):
             count = sum(value[1] for value in samples.values())
             nll = sum(value[0] for value in samples.values())
             yield {"experiment": exp, "mode": mode, "K": k, "source": source, "prompt_length": prompt,
+                   "continuation_tokens": continuation, "checkpoint_id": checkpoint,
                    **dict(zip(COMPATIBILITY, metadata)), "position_start": position, "n_examples": len(samples),
                    "n_targets": count, "nll_sum": nll, "nll": nll / count}
 
@@ -103,6 +110,8 @@ def make_report(root: Path, output: Path):
     synthetic_group = aligned.get("synthetic")
     if natural_group and synthetic_group and (
         natural_group[1][:4] != synthetic_group[1][:4] or natural_group[1][7:] != synthetic_group[1][7:]
+        or any(_checkpoint_id(natural_group[2][exp][0]) != _checkpoint_id(synthetic_group[2][exp][0])
+               for exp in EXPERIMENTS)
     ):
         synthetic_group = None
     primary = []
@@ -115,15 +124,19 @@ def make_report(root: Path, output: Path):
             and row["capacity"] == 2048 and row["status"] == "success"
             and ref and row["input_tokens_seen"] == ref["input_tokens_seen"]
             and all(row.get(field) == ref.get(field) for field in ("seed", "revision", "dtype", "backend", "far_backend"))
+            and _checkpoint_id(row) == _checkpoint_id(ref)
             and row["prefill"] == "parallel_K" and row["K"] == 1
         ]
         latest_benchmark = measured[-1] if measured else {}
         loss = _nll(natural) if natural else None
         status_file = root / exp / "status.json"
-        status = json.loads(status_file.read_text())["status"] if status_file.exists() else None
+        status = json.loads(status_file.read_text()) if status_file.exists() else {}
         primary.append({"experiment": exp, "parameters": ref.get("parameter_count", PARAMETERS[exp]),
-                        "N_star": ref.get("target_input_tokens"), "compared_input_tokens": ref.get("input_tokens_seen"),
-                        "elapsed_seconds": ref.get("elapsed_seconds"), "gpu_hours": ref.get("gpu_hours"),
+                        "N_star": ref.get("target_input_tokens", status.get("target_input_tokens")),
+                        "trained_input_tokens": status.get("input_tokens_seen"),
+                        "compared_input_tokens": ref.get("input_tokens_seen"),
+                        "elapsed_seconds": ref.get("elapsed_seconds", status.get("elapsed_seconds")),
+                        "gpu_hours": ref.get("gpu_hours", status.get("gpu_hours")),
                         "exact_natural_2k_n": len(natural) if natural else None,
                         "exact_natural_2k_nll": loss, "exact_natural_2k_ppl": math.exp(loss) if loss is not None else None,
                         "exact_retrieval_n": len(synthetic) if synthetic else None,
@@ -131,14 +144,16 @@ def make_report(root: Path, output: Path):
                                                            len(synthetic) if synthetic else None),
                         "nominal_kv_mib_2k": _nominal(exp, 2048), "nominal_kv_mib_8k": _nominal(exp, 8192),
                         "measured_decode_tokens_per_second_b1_2k_k1_prefill": latest_benchmark.get("decode_tokens_per_second"),
-                        "training_status": status})
+                        "training_status": status.get("status")})
     mismatch = []
     parallel = defaultdict(dict)
     exact = defaultdict(dict)
     for row in examples:
         if row["experiment"] not in {"E2", "E3", "E4"} or row["suite"] != "natural":
             continue
-        signature = (row["experiment"], _compatible(row))
+        if row["checkpoint"] == "time_cap":
+            continue
+        signature = (row["experiment"], _compatible(row), _checkpoint_id(row))
         if row["mode"] == "exact":
             exact[signature][row["sample_id"]] = row
         elif row["mode"] == "parallel_K":
@@ -149,7 +164,7 @@ def make_report(root: Path, output: Path):
             e_nll = _nll([exact[signature][i] for i in common])
             p_nll = _nll([other[i] for i in common])
             mismatch.append({"experiment": signature[0], **dict(zip(COMPATIBILITY, signature[1])),
-                             "K": k, "n_examples": len(common), "exact_nll": e_nll,
+                             "K": k, "checkpoint_id": signature[2], "n_examples": len(common), "exact_nll": e_nll,
                              "parallel_nll": p_nll, "delta_exact_minus_parallel": e_nll - p_nll})
     contrasts = []
     paired = []
