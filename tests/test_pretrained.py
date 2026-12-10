@@ -70,12 +70,14 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
     from collections import Counter
 
     from fbt_kv.data import Corpus, prepare_data
+    from fbt_kv.data_verify import verify_data
 
     fineweb = tmp_path / "fineweb.jsonl"
     counts = Counter()
     with fineweb.open("w") as stream:
         for i in range(500):
-            text = f"Document number {i}. " + ("This sample chapter has only test tokens. " * 180)
+            text = "".join(f"Document number {i}, test passage {j}. This sample chapter contains only fixture tokens. "
+                           for j in range(120))
             bucket = int(hashlib.sha256(text.strip().encode()).hexdigest()[:8], 16) % 100
             split = "dev" if bucket < 5 else "test" if bucket < 10 else "train"
             if counts[split] < 6:
@@ -89,10 +91,11 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
         directory = pg19 / split
         directory.mkdir(parents=True)
         for i in range(4 if split == "train" else 2):
-            text = f"A fixture book numbered {i} from {split}. " + ("Water flowed by the bridge. " * 150)
+            text = "".join(f"A fixture book numbered {i} from {split}, page {j}. Water flowed by the bridge. "
+                           for j in range(100))
             (directory / f"{split}-{i}.txt").write_text(text)
     cfg = tiny_config(model={"tiny": False, "local_model_path": pretrained_path},
-                      training={"seq_len": 320},
+                      training={"seq_len": 320, "target_max_input_tokens": 6400},
                       inference={"lengths": [320, 512]},
                       data={"tiny": False, "fineweb": str(fineweb), "fineweb_revision": "local-fixture",
                             "pg19": str(pg19), "pg19_revision": "local-fixture", "distances": [96, 128]})
@@ -112,3 +115,14 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
         ids, labels, mask, meta = synthetic.batch([0], "cpu")
         assert labels[mask].tolist() == meta[0]["answer_ids"]
         assert ids.shape == (1, 320)
+
+    cfg.data.prepared_dir = str(root)
+    cfg.out = str(tmp_path / "verified")
+    report = verify_data(cfg)
+    assert report["status"] == "verified"
+    assert report["pilot"]["max_whole_batch_input_tokens"] == 6400
+    assert len(report["sets"]) == 7
+    shard = root / "train.jsonl"
+    shard.write_text(shard.read_text() + "\n")
+    with pytest.raises(ValueError, match="Checksum mismatch"):
+        verify_data(cfg)

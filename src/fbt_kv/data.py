@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import random
 import tempfile
 from pathlib import Path
@@ -14,6 +15,7 @@ from .synthetic import TASKS, build_example
 
 MIX = ["fineweb_edu"] * 8 + ["pg19", "synthetic"]
 SPLITS = ("dev", "test")
+LOGGER = logging.getLogger(__name__)
 
 
 def write_json(path, value):
@@ -135,7 +137,10 @@ def _fill_natural(config, source, tokenizer, targets, seen):
     remaining = {split: sorted(rows, key=lambda row: row[0][1].shape[1])
                  for split, rows in targets.items()}
     rng.shuffle(remaining["train"])
-    for official_split, doc_id, text in _natural_documents(config.data, source):
+    for scanned, (official_split, doc_id, text) in enumerate(_natural_documents(config.data, source), start=1):
+        if scanned % 50000 == 0:
+            LOGGER.info("%s: scanned %s documents, %s windows left",
+                        source, scanned, {split: len(rows) for split, rows in remaining.items()})
         if not text:
             continue
         doc_hash = hashlib.sha256(text.strip().encode()).hexdigest()
@@ -177,6 +182,7 @@ def _fill_natural(config, source, tokenizer, targets, seen):
                 if source != "pg19":
                     break
         if not any(remaining.values()):
+            LOGGER.info("%s: filled all quotas after scanning %s documents", source, scanned)
             return
     missing = {split: len(jobs) for split, jobs in remaining.items() if jobs}
     if missing:
@@ -220,6 +226,7 @@ def prepare_data(config, output=None):
         for source, targets in tasks.items():
             _fill_natural(config, source, tokenizer, targets, seen)
 
+        LOGGER.info("Natural windows ready; generating synthetic retrieval rows")
         rng = random.Random(cfg.seed + 11)
         synth_train = [(train, i) for i, source in enumerate(order) if source == "synthetic"]
         conditions = [(task, distance) for distance in cfg.distances for task in TASKS]
@@ -257,6 +264,7 @@ def prepare_data(config, output=None):
             }
         write_json(stage / "eval_manifest.json", {**common, "sets": eval_info})
         stage.replace(root)
+    LOGGER.info("Prepared corpus published at %s", root)
     return root
 
 
