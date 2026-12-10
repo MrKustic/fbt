@@ -242,6 +242,9 @@ def _resume_plan(out):
     from zipfile import is_zipfile
 
     plan_path = out / "preflight" / "pilot_plan.json"
+    if not plan_path.is_file():
+        archives = (out / "restarts").glob("before-*/preflight/pilot_plan.json")
+        plan_path = max(archives, key=lambda path: path.stat().st_mtime, default=plan_path)
     previous = json.loads(plan_path.read_text())
     checkpoints = {}
     for exp in EXPERIMENTS:
@@ -367,7 +370,7 @@ def pilot(args):
     config = _pilot_config(args)
     start = time.monotonic()
     previous, checkpoints = (None, {})
-    if args.resume and not args.dry_run:
+    if args.resume:
         previous, checkpoints = _resume_plan(out)
     if not args.dry_run and not args.resume and args.stage in {"all", "preflight"}:
         must_be_new = out if args.stage == "all" else out / "preflight"
