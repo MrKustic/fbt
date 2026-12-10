@@ -74,7 +74,7 @@ def build_example(tokenizer, length, distance, task, split, seed, tiny=False):
                 "answer_end": len(ids), "answer_ids": ids[answer_start:],
                 "answer": answer, "distractor_values": decoy_values,
                 "old_value": old if task == "latest_write" else None,
-                "record_id": key, "distractor_ids": decoy_ids,
+                "record_id": key, "distractor_ids": decoy_ids if task == "associative" else decoy_ids[:2],
             }
         gap_delta = distance - actual_distance
         gap += gap_delta

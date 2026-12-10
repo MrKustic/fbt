@@ -61,3 +61,51 @@ def test_real_tokenizer_synthetic_boundaries(pretrained_path):
             assert row[meta["answer_start"]:].tolist() == meta["answer_ids"]
             expected = tokenizer.decode(meta["answer_ids"]).strip()
             assert expected == meta["answer"] + "."
+
+
+@pytest.mark.pretrained
+def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_path):
+    import hashlib
+    import json
+    from collections import Counter
+
+    from fbt_kv.data import Corpus, prepare_data
+
+    fineweb = tmp_path / "fineweb.jsonl"
+    counts = Counter()
+    with fineweb.open("w") as stream:
+        for i in range(500):
+            text = f"Document number {i}. " + ("This sample chapter has only test tokens. " * 120)
+            bucket = int(hashlib.sha256(text.strip().encode()).hexdigest()[:8], 16) % 100
+            split = "dev" if bucket < 5 else "test" if bucket < 10 else "train"
+            if counts[split] < 6:
+                counts[split] += 1
+                stream.write(json.dumps({"id": f"fineweb-{i}", "text": text}) + "\n")
+            if all(counts[split] == 6 for split in ("train", "dev", "test")):
+                break
+    assert min(counts.values()) == 6
+    pg19 = tmp_path / "pg19"
+    for split in ("train", "validation", "test"):
+        directory = pg19 / split
+        directory.mkdir(parents=True)
+        for i in range(4):
+            text = f"A fixture book numbered {i} from {split}. " + ("Water flowed by the bridge. " * 150)
+            (directory / f"{split}-{i}.txt").write_text(text)
+    cfg = tiny_config(model={"tiny": False, "local_model_path": pretrained_path},
+                      training={"seq_len": 320},
+                      inference={"lengths": [320, 512]},
+                      data={"tiny": False, "fineweb": str(fineweb), "fineweb_revision": "local-fixture",
+                            "pg19": str(pg19), "pg19_revision": "local-fixture", "distances": [96, 128]})
+    root = prepare_data(cfg, output=tmp_path / "prepared")
+    train = Corpus(root)
+    assert Counter(row["source"] for row in train.metadata) == {"fineweb_edu": 16, "pg19": 2, "synthetic": 2}
+    train_docs = {row["doc_sha256"] for row in train.metadata if row["source"] != "synthetic"}
+    for split in ("dev", "test"):
+        for length in (320, 512):
+            corpus = Corpus(root, split, "natural", length)
+            assert len(corpus) == 4 and len(corpus.ids[0]) == length + 1
+            assert train_docs.isdisjoint(row["doc_sha256"] for row in corpus.metadata)
+        synthetic = Corpus(root, split, "synthetic", 320)
+        ids, labels, mask, meta = synthetic.batch([0], "cpu")
+        assert labels[mask].tolist() == meta[0]["answer_ids"]
+        assert ids.shape == (1, 320)

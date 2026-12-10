@@ -187,7 +187,8 @@ def train(config, *, stop_after_steps=None):
     world = int(os.getenv("WORLD_SIZE", "1"))
     rank = int(os.getenv("RANK", "0"))
     if world > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo",
+                                device_id=device if device.type == "cuda" else None)
     interrupts = [False]
     previous = {sig: signal.signal(sig, lambda *_: interrupts.__setitem__(0, True))
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1)}

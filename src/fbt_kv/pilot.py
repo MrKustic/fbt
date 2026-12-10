@@ -143,7 +143,9 @@ def _eval_phase(args, out, deadline, statuses):
         if not args.dry_run and time.monotonic() >= deadline:
             statuses["eval_skipped_from"] = name
             break
-        commands = list(_evaluate_commands(args, out / "eval" / name, options, action, checkpoints))
+        higher_k = action == "benchmark" and any(opt in {"inference.k=2", "inference.k=3"} for opt in options)
+        selected = {exp: path for exp, path in checkpoints.items() if not higher_k or exp not in {"E0", "E1"}}
+        commands = list(_evaluate_commands(args, out / "eval" / name, options, action, selected))
         for start in range(0, len(commands), 4):
             statuses.update(_run(commands[start:start + 4], deadline, args.dry_run))
     time_cap = {exp: out / exp / "time_cap.pt" for exp in EXPERIMENTS
