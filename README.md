@@ -154,7 +154,7 @@ fbt action=report report_root=runs/pilot out=runs/pilot/report
 
 ```bash
 sbatch --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --mem=96G --time=02:00:00 \
-  --output=runs/slurm/fbt-exact-%j.log scripts/run_eval.sh --execute --exact-only \
+  --output=runs/slurm/fbt-exact-%j.log scripts/run_pilot.sh --stage evaluate --execute --exact-only \
   --total-hours 2 --out runs/pilot inference.batch_size=16
 ```
 
