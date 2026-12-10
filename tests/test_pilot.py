@@ -39,3 +39,13 @@ def test_pilot_rejects_mismatched_corpus(tmp_path):
     paths[-1].write_text(json.dumps(data))
     with pytest.raises(ValueError, match="must match"):
         calibrate(paths)
+
+
+def test_console_entry_can_load_packaged_hydra_configs():
+    import subprocess
+    import sys
+
+    invocation = [sys.executable, "-c", "from fbt_kv.cli import main; main()", "--cfg", "job", "experiment=e3"]
+    result = subprocess.run(invocation, check=True, capture_output=True, text=True)
+    assert "id: E3" in result.stdout
+    assert "feedback: far" in result.stdout
