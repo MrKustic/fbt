@@ -86,6 +86,7 @@ inference:
   prompt_length: 1536
   greedy_limit: 0
   checkpoint: null
+  override_backend: false
   prompt: ''
   generation_tokens: 32
   bench_capacity: 2048

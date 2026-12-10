@@ -149,9 +149,10 @@ def _eval_phase(args, out, deadline, statuses):
     time_cap = {exp: out / exp / "time_cap.pt" for exp in EXPERIMENTS
                 if (out / exp / "time_cap.pt").exists()}
     if time_cap and time.monotonic() < deadline:
-        statuses.update(_run(list(_evaluate_commands(
-            args, out / "eval" / "time_cap", ["inference.limit=16"], "evaluate", time_cap,
-        ))[:4], deadline, args.dry_run))
+        jobs = list(_evaluate_commands(args, out / "eval" / "time_cap",
+                                       ["inference.limit=16"], "evaluate", time_cap))
+        for start in range(0, len(jobs), 4):
+            statuses.update(_run(jobs[start:start + 4], deadline, args.dry_run))
 
 
 def pilot(args):
@@ -172,10 +173,12 @@ def pilot(args):
     if args.stage in {"all", "preflight"}:
         profile_root = out / "preflight"
         print("Preflight 0–2 h: CUDA differential tests followed by representative E0–E4 profiles", flush=True)
+        asset = next((value.split("=", 1)[1] for value in reversed(args.overrides)
+                      if value.startswith("model.local_model_path=")), "data/model")
         smoke_test = ["srun", "--exact", "--exclusive", "--nodes=1", "--ntasks=1",
                       f"--cpus-per-task={args.cpus_per_gpu}", "--gres=gpu:1", "--kill-on-bad-exit=1",
-                      "env", "FBT_REQUIRE_CUDA=1", sys.executable, "-m", "pytest", "-q", "-rs",
-                      "tests/test_cuda.py", "-k", "flash_attention_matches_reference"]
+                      "env", "FBT_REQUIRE_CUDA=1", "FBT_REAL_GPU=1", f"FBT_MODEL_PATH={asset}",
+                      sys.executable, "-m", "pytest", "-q", "-rs", "tests/test_cuda.py"]
         initial_tests = _run([(smoke_test, profile_root / "cuda_tests.log")], start + min(900, initial), args.dry_run)
         statuses.update(initial_tests)
         if any(value != 0 for value in initial_tests.values()):
@@ -220,7 +223,7 @@ def pilot(args):
         statuses.update(_run(commands[4:], next_deadline, args.dry_run))
     if args.stage in {"all", "evaluate"}:
         print("Evaluation: aligned exact 2K, synthetic, K-pass, and KV benchmarks; reserve for pending work", flush=True)
-        end = start + (args.total_hours if args.stage == "all" else min(args.total_hours, 3)) * 3600
+        end = min(start + args.total_hours * 3600, time.monotonic() + 3 * 3600)
         _eval_phase(args, out, end - 120, statuses)
         statuses.update(_run([(report_command, out / "logs" / "report.log")], end - 10, args.dry_run))
     if not args.dry_run:

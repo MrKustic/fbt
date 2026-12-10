@@ -20,10 +20,10 @@ def load_inference_model(config):
     if checkpoint:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
         architecture = OmegaConf.create(payload["config"])
-        # A relocated snapshot or explicit backend is allowed for evaluation and logged.
         architecture.model.local_model_path = config.model.local_model_path
-        architecture.model.attention_backend = config.model.attention_backend
-        architecture.model.far_backend = config.model.far_backend
+        if config.inference.override_backend:
+            architecture.model.attention_backend = config.model.attention_backend
+            architecture.model.far_backend = config.model.far_backend
         if not architecture.model.tiny:
             manifest = asset_manifest(architecture.model.local_model_path)
             if manifest["revision"] != payload["meta"]["revision"]:
@@ -75,6 +75,8 @@ def score_batch(model, inputs, labels, score_start, score_end, mode, k, prompt_l
 
 @torch.inference_mode()
 def greedy_ids(model, prompt, steps, mode="exact", k=1):
+    if steps < 1 or mode not in {"exact", "parallel"}:
+        raise ValueError("Generation requires positive steps and exact or parallel prefill")
     capacity = prompt.size(1) + steps - 1
     if mode == "exact":
         logits, state = model.prefill_exact(prompt, capacity)

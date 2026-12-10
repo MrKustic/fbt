@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Causal latent feedback and hybrid KV-cache experiments"
 requires-python = ">=3.10"
 dependencies = [
-  "torch>=2.4,<3",
+  "torch>=2.7,<3",
   "transformers==4.51.3",
   "hydra-core==1.3.2",
   "huggingface-hub>=0.30,<1",

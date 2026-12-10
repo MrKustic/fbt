@@ -80,7 +80,7 @@ def make_report(root: Path, output: Path):
     examples = list(_rows(root, "eval_examples.jsonl"))
     eval_rows = list(_rows(root, "eval_results.jsonl"))
     bench = list(_rows(root, "benchmark_results.jsonl"))
-    train = list(_rows(root, "metrics.jsonl"))
+    train = [row for exp in EXPERIMENTS for row in _rows(root / exp, "metrics.jsonl")]
     aligned = _pilot_rows(examples)
     natural_group = aligned.get("natural")
     synthetic_group = aligned.get("synthetic")
@@ -225,7 +225,8 @@ def _plots(out, train, primary, mismatch, synthetic_group, bench):
     for row in measured:
         row["prefill_peak"] = max((i["prefill_memory"]["peak_allocated_bytes"] or 0
                                    for i in row["measurements"]), default=0) or None
-        row["series"] = f'{row["experiment"]} B={row["batch_size"]} {row["prefill"]} K={row["K"]}'
+        row["series"] = (f'{row["experiment"]} B={row["batch_size"]} {row["prefill"]} K={row["K"]} '
+                         f'{row["dtype"]} {row["backend"]} N={row["input_tokens_seen"]}')
     plot("prefill_latency", measured, "prompt_length", "prefill_seconds", "series", "Prompt tokens", "Prefill seconds")
     plot("prefill_peak_vram", measured, "prompt_length", "prefill_peak", "series", "Prompt tokens", "Peak allocated bytes")
     plot("decode_throughput", measured, "capacity", "decode_tokens_per_second", "series", "Capacity", "Decode tokens/second")

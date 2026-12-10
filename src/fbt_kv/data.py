@@ -134,6 +134,7 @@ def _fill_natural(config, source, tokenizer, targets, seen):
     # Start with longest held-out rows so rare eligible documents fill those first.
     remaining = {split: sorted(rows, key=lambda row: row[0][1].shape[1])
                  for split, rows in targets.items()}
+    rng.shuffle(remaining["train"])
     for official_split, doc_id, text in _natural_documents(config.data, source):
         if not text:
             continue
@@ -235,6 +236,7 @@ def prepare_data(config, output=None):
             "seed": cfg.seed, "tokenizer_revision": assets["revision"],
             "tokenizer_sha256": assets.get("sha256", {}).get("tokenizer.json"),
             "fineweb_revision": cfg.fineweb_revision, "pg19_revision": cfg.pg19_revision,
+            "fineweb_path": cfg.fineweb, "pg19_path": cfg.pg19,
             "document_split": "FineWeb stripped-text SHA-256 buckets; PG-19 official split",
             "packing": False, "special_tokens": False, "synthetic_answer_boundary": "period",
             "synthetic_distance_bins": list(cfg.distances),
