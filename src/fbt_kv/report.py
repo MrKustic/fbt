@@ -15,9 +15,10 @@ COMPATIBILITY = ("seed", "input_tokens_seen", "revision", "eval_manifest_sha256"
 
 def _rows(root, filename):
     for path in sorted(root.rglob(filename)):
-        for line in path.read_text().splitlines():
-            if line:
-                yield json.loads(line)
+        with path.open() as stream:
+            for line in stream:
+                if line.endswith("\n") and line.strip():
+                    yield json.loads(line)
 
 
 def _csv(path, rows):

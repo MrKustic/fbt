@@ -161,7 +161,8 @@ def _profile_runtime(device):
     except PackageNotFoundError:
         flash_version = None
     gpu = torch.cuda.get_device_properties(device) if device.type == "cuda" else None
-    return {"gpu": None if gpu is None else gpu.name,
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return {"git": commit.stdout.strip() or None,"gpu": None if gpu is None else gpu.name,
             "gpu_memory_bytes": None if gpu is None else gpu.total_memory,
             "compute_capability": None if gpu is None else [gpu.major, gpu.minor],
             "torch": str(torch.__version__), "cuda": torch.version.cuda, "flash_attn": flash_version}

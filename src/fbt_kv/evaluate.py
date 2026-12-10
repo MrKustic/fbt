@@ -1,5 +1,6 @@
 """Exact teacher-forced replay and explicitly labeled K-pass evaluation."""
 
+import fcntl
 import json
 import math
 import time
@@ -124,17 +125,40 @@ def _aggregate(rows):
                "greedy_accuracy": sum(greedy) / len(greedy) if greedy else None}
 
 
+def _read_records(path):
+    if not path.exists():
+        return []
+    rows = []
+    with path.open("r+b") as stream:
+        while line := stream.readline():
+            if not line.endswith(b"\n"):
+                # The last write may have been interrupted by the Slurm deadline.
+                stream.truncate(stream.tell() - len(line))
+                break
+            rows.append(json.loads(line))
+    return rows
+
+
+def _selection_matches(row, context):
+    return all(row.get(key) == value for key, value in context.items())
+
+
 def evaluate(config):
     output = Path(config.out)
     output.mkdir(parents=True, exist_ok=True)
     status = output / "eval_status.json"
-    write_json(status, {"status": "running", "mode": config.inference.mode, "completed_examples": 0})
-    try:
-        _evaluate(config, output, status)
-    except Exception as exc:
-        previous = json.loads(status.read_text())
-        write_json(status, {**previous, "status": "error", "reason": str(exc)})
-        raise
+    with (output / ".eval.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Evaluation already owns {output}") from exc
+        write_json(status, {"status": "running", "mode": config.inference.mode, "completed_examples": 0})
+        try:
+            _evaluate(config, output, status)
+        except Exception as exc:
+            previous = json.loads(status.read_text())
+            write_json(status, {**previous, "status": "error", "reason": str(exc)})
+            raise
 
 
 def _evaluate(config, output, status):
@@ -158,6 +182,10 @@ def _evaluate(config, output, status):
         if not 1 <= cfg.prompt_length < cfg.length or not 1 <= count <= available:
             raise ValueError("Approximate prefill needs a positive continuation inside the context")
         continuation_end = cfg.prompt_length - 1 + count
+    examples_path = output / "eval_examples.jsonl"
+    summary_path = output / "eval_results.jsonl"
+    examples = _read_records(examples_path)
+    summaries = _read_records(summary_path)
     for mode, requested_k in modes:
         k = None if mode == "exact" else model.effective_k(requested_k)
         method = {"exact": "exact", "parallel": "parallel_K", "approx": "approx_prefill_K_then_replay"}[mode]
@@ -169,12 +197,18 @@ def _evaluate(config, output, status):
             "backend": model.attention.backend, "far_backend": model.attention.far_method,
             "dtype": cfg.dtype, "requested_examples": limit - cfg.offset,
             "selection_start": cfg.offset, "selection_stop": limit,
+            "position_bin_size": cfg.position_bin_size,
+            "greedy_limit": cfg.greedy_limit if cfg.suite == "synthetic" and mode == "exact" else None,
         }
         sync(device)
         tick = time.monotonic()
-        results = []
-        for offset in range(cfg.offset, limit, cfg.batch_size):
-            indices = list(range(offset, min(offset + cfg.batch_size, limit)))
+        restored = {row["sample_id"]: row for row in examples if _selection_matches(row, context)}
+        selection = range(cfg.offset, limit)
+        selected_ids = [corpus.metadata[i]["sample_id"] for i in selection]
+        results = [restored[sample] for sample in selected_ids if sample in restored]
+        remaining = [i for i in selection if corpus.metadata[i]["sample_id"] not in restored]
+        for offset in range(0, len(remaining), cfg.batch_size):
+            indices = remaining[offset:offset + cfg.batch_size]
             ids, labels, mask, rows = corpus.batch(indices, device)
             start, end = 0, cfg.length
             if cfg.suite == "synthetic":
@@ -193,8 +227,8 @@ def _evaluate(config, output, status):
             per_seq = torch.stack(((nll * mask).sum(dim=1), mask.sum(dim=1),
                                    (correct & mask).sum(dim=1)), dim=-1).tolist()
             greedy = {}
-            if cfg.suite == "synthetic" and mode == "exact" and offset < cfg.greedy_limit:
-                greedy = _greedy_score(model, ids, rows, cfg.greedy_limit - offset)
+            if cfg.suite == "synthetic" and mode == "exact" and indices[0] < cfg.greedy_limit:
+                greedy = _greedy_score(model, ids, rows, sum(i < cfg.greedy_limit for i in indices))
             bins = {}
             if cfg.suite == "natural":
                 for pos in range(0, cfg.length, cfg.position_bin_size):
@@ -214,13 +248,17 @@ def _evaluate(config, output, status):
                     "position_bins": {pos: values[i] for pos, values in bins.items()},
                 }
                 results.append(result)
-                append_jsonl(output / "eval_examples.jsonl", result)
+                append_jsonl(examples_path, result)
             write_json(status, {"status": "running", "mode": method, "K": k,
                                 "completed_examples": len(results), "requested_examples": limit - cfg.offset})
         sync(device)
         elapsed = time.monotonic() - tick
+        summarized = {(row["source"], row["task"], row["distance"])
+                      for row in summaries if _selection_matches(row, context)}
         for row in _aggregate(results):
-            append_jsonl(output / "eval_results.jsonl", {**context, **row, "elapsed_seconds": elapsed,
-                                                          "status": "success"})
+            if (row["source"], row["task"], row["distance"]) not in summarized:
+                append_jsonl(summary_path, {**context, **row, "elapsed_seconds": elapsed,
+                                            "resumed_examples": len(selected_ids) - len(remaining),
+                                            "status": "success"})
     write_json(status, {"status": "success", "mode": cfg.mode, "completed_examples": limit - cfg.offset,
                         "requested_examples": limit - cfg.offset, "modes_completed": len(modes)})
