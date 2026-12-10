@@ -151,8 +151,7 @@ def _fill_natural(config, source, tokenizer, targets, seen):
         if len(text) < size:
             continue
         ids = tokenizer.encode(text, add_special_tokens=False, verbose=False)
-        eligible = sorted(range(len(jobs)), reverse=True) if split != "train" else None
-        if eligible is None:
+        if split == "train":
             offsets = list(range(0, len(ids) - size + 1, size))
             rng.shuffle(offsets)
             for offset in offsets[:len(jobs)]:
@@ -161,15 +160,21 @@ def _fill_natural(config, source, tokenizer, targets, seen):
                     "source": source, "doc_id": doc_id or doc_hash, "doc_sha256": doc_hash, "offset": offset,
                 })
         else:
-            for j in eligible:
+            # Official PG-19 validation has only 50 books. A book can supply one
+            # example at each eligible length within its own official split.
+            used_sizes = set()
+            for j in range(len(jobs) - 1, -1, -1):
                 shard, i = jobs[j]
                 size = shard[1].shape[1]
-                if len(ids) >= size:
-                    offset = rng.randrange(len(ids) - size + 1)
-                    _put(shard, i, ids[offset:offset + size], {
-                        "source": source, "doc_id": doc_id or doc_hash, "doc_sha256": doc_hash, "offset": offset,
-                    })
-                    del jobs[j]
+                if size in used_sizes or len(ids) < size:
+                    continue
+                offset = rng.randrange(len(ids) - size + 1)
+                _put(shard, i, ids[offset:offset + size], {
+                    "source": source, "doc_id": doc_id or doc_hash, "doc_sha256": doc_hash, "offset": offset,
+                })
+                del jobs[j]
+                used_sizes.add(size)
+                if source != "pg19":
                     break
         if not any(remaining.values()):
             return
@@ -238,6 +243,7 @@ def prepare_data(config, output=None):
             "fineweb_revision": cfg.fineweb_revision, "pg19_revision": cfg.pg19_revision,
             "fineweb_path": cfg.fineweb, "pg19_path": cfg.pg19,
             "document_split": "FineWeb stripped-text SHA-256 buckets; PG-19 official split",
+            "pg19_eval_book_reuse": "one window per book and length within its official split",
             "packing": False, "special_tokens": False, "synthetic_answer_boundary": "period",
             "synthetic_distance_bins": list(cfg.distances),
         }

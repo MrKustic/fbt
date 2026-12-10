@@ -88,7 +88,7 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
     for split in ("train", "validation", "test"):
         directory = pg19 / split
         directory.mkdir(parents=True)
-        for i in range(4):
+        for i in range(4 if split == "train" else 2):
             text = f"A fixture book numbered {i} from {split}. " + ("Water flowed by the bridge. " * 150)
             (directory / f"{split}-{i}.txt").write_text(text)
     cfg = tiny_config(model={"tiny": False, "local_model_path": pretrained_path},
@@ -101,10 +101,13 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
     assert Counter(row["source"] for row in train.metadata) == {"fineweb_edu": 16, "pg19": 2, "synthetic": 2}
     train_docs = {row["doc_sha256"] for row in train.metadata if row["source"] != "synthetic"}
     for split in ("dev", "test"):
+        books_by_length = []
         for length in (320, 512):
             corpus = Corpus(root, split, "natural", length)
             assert len(corpus) == 4 and len(corpus.ids[0]) == length + 1
             assert train_docs.isdisjoint(row["doc_sha256"] for row in corpus.metadata)
+            books_by_length.append({row["doc_id"] for row in corpus.metadata if row["source"] == "pg19"})
+        assert len(books_by_length[0]) == 2 and books_by_length[0] == books_by_length[1]
         synthetic = Corpus(root, split, "synthetic", 320)
         ids, labels, mask, meta = synthetic.batch([0], "cpu")
         assert labels[mask].tolist() == meta[0]["answer_ids"]
