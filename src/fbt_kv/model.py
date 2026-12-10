@@ -134,9 +134,14 @@ class HybridFBT(nn.Module):
     @torch.no_grad()
     def _prepare(self, input_ids, k):
         raw = None
-        for _ in range(k - 1):
-            incoming = None if raw is None else shift(self.feedback.project(raw))
-            raw = self.backbone_forward(input_ids, incoming, collect_raw=True, collect_logits=False).raw
+        device_type = input_ids.device.type
+        # The outer AMP scope also covers the grad pass. Reusing its cached casts from
+        # no_grad would silently drop gradients or break activation recomputation.
+        with torch.autocast(device_type, enabled=torch.is_autocast_enabled(device_type),
+                            cache_enabled=False):
+            for _ in range(k - 1):
+                incoming = None if raw is None else shift(self.feedback.project(raw))
+                raw = self.backbone_forward(input_ids, incoming, collect_raw=True, collect_logits=False).raw
         return raw
 
     def nll(self, hidden, labels):

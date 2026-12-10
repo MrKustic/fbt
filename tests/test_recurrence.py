@@ -135,3 +135,17 @@ def test_identical_e2_e3_feedback_initialization(model_factory):
     e2, e3 = model_factory("e2"), model_factory("e3")
     for a, b in zip(e2.feedback.parameters(), e3.feedback.parameters()):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("experiment", ["e2", "e3", "e4"])
+def test_bf16_preparation_does_not_pollute_grad_autocast_cache(model_factory, experiment):
+    model = model_factory(experiment, model={"checkpoint_layers": True})
+    ids = tokens()
+    with torch.autocast("cpu", torch.bfloat16):
+        loss, _ = model(ids[:, :-1], ids[:, 1:], torch.ones_like(ids[:, 1:], dtype=torch.bool), K=3)
+    loss.backward()
+    for name, parameter in model.named_parameters():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+        if name.startswith("feedback."):
+            assert parameter.grad.count_nonzero() > 0, name
