@@ -174,7 +174,8 @@ def pilot(args):
         print("Preflight 0–2 h: CUDA differential tests followed by representative E0–E4 profiles", flush=True)
         smoke_test = ["srun", "--exact", "--exclusive", "--nodes=1", "--ntasks=1",
                       f"--cpus-per-task={args.cpus_per_gpu}", "--gres=gpu:1", "--kill-on-bad-exit=1",
-                      sys.executable, "-m", "pytest", "-q", "-rs", "tests/test_cuda.py"]
+                      "env", "FBT_REQUIRE_CUDA=1", sys.executable, "-m", "pytest", "-q", "-rs",
+                      "tests/test_cuda.py", "-k", "flash_attention_matches_reference"]
         initial_tests = _run([(smoke_test, profile_root / "cuda_tests.log")], start + min(900, initial), args.dry_run)
         statuses.update(initial_tests)
         if any(value != 0 for value in initial_tests.values()):

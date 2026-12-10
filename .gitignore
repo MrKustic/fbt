@@ -9,3 +9,5 @@ runs/
 outputs/
 multirun/
 slurm-*.out
+.deps/
+.uv/
