@@ -18,6 +18,11 @@ def main(config):
     elif action == "prepare_data":
         from .data import prepare_data
         prepare_data(config)
+    elif action == "verify_data":
+        from .data_verify import verify_data
+        report = verify_data(config)
+        print(f"Verified {len(report['sets'])} shards and "
+              f"{report['sets']['train']['input_tokens']:,} training input tokens")
     elif action == "train":
         from .train import train
         train(config)
