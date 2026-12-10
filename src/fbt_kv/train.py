@@ -316,8 +316,9 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
             inputs, labels, mask, meta = corpus.batch(indices, device)
             synth = torch.tensor([m["source"] == "synthetic" for m in meta], device=device)
             context = wrapped.no_sync() if world > 1 and j + 1 < len(microbatches) else nullcontext()
-            with context, torch.autocast(device.type, torch.bfloat16, enabled=cfg.dtype == "bf16"):
-                loss, nll = wrapped(inputs, labels, mask, K=k)
+            with context:
+                with torch.autocast(device.type, torch.bfloat16, enabled=cfg.dtype == "bf16"):
+                    loss, nll = wrapped(inputs, labels, mask, K=k)
                 (loss / len(microbatches)).backward()
             counts = mask.sum(dim=1)
             row_nll = (nll * mask).sum(dim=1)
