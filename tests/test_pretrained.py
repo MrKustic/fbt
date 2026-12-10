@@ -75,7 +75,7 @@ def test_prepare_real_tokenizer_corpus_from_local_sources(pretrained_path, tmp_p
     counts = Counter()
     with fineweb.open("w") as stream:
         for i in range(500):
-            text = f"Document number {i}. " + ("This sample chapter has only test tokens. " * 120)
+            text = f"Document number {i}. " + ("This sample chapter has only test tokens. " * 180)
             bucket = int(hashlib.sha256(text.strip().encode()).hexdigest()[:8], 16) % 100
             split = "dev" if bucket < 5 else "test" if bucket < 10 else "train"
             if counts[split] < 6:
