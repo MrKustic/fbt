@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from fbt_kv.pilot import EXPERIMENTS, STAGE_HOURS, calibrate, slurm_command
+from fbt_kv.pilot import EXPERIMENTS, STAGE_HOURS, _keep_resume_target, calibrate, slurm_command
 
 
 def _profiles(tmp_path):
@@ -88,3 +88,14 @@ def test_15_hour_pilot_reserves_time_for_evaluation_and_recalibrates(tmp_path):
     assert plan["seconds_single_gpu"] == 28800
     assert plan["seconds_E4"] == 7200
     assert plan["target_input_tokens"] < calibrate(files)["target_input_tokens"]
+
+def test_resume_preserves_original_token_schedule(tmp_path):
+    profiles = _profiles(tmp_path)
+    previous = calibrate(profiles, seconds_single=28800, seconds_ddp=7200)
+    faster_slot = calibrate(profiles)
+    resumed = _keep_resume_target(faster_slot, previous)
+    assert resumed["target_input_tokens"] == previous["target_input_tokens"]
+    assert resumed["optimizer_steps"] == previous["optimizer_steps"]
+    assert resumed["warmup_steps"] == previous["warmup_steps"]
+    with pytest.raises(ValueError, match="resuming requires"):
+        _keep_resume_target(previous, faster_slot)

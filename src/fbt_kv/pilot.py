@@ -238,7 +238,51 @@ def _pilot_config(args):
     return base
 
 
-def _check_setup(config, out, need_training):
+def _resume_plan(out):
+    from zipfile import is_zipfile
+
+    plan_path = out / "preflight" / "pilot_plan.json"
+    previous = json.loads(plan_path.read_text())
+    checkpoints = {}
+    for exp in EXPERIMENTS:
+        root = out / exp
+        if not (root / "metrics.jsonl").exists():
+            continue
+        checkpoint = root / "resume.pt"
+        if not is_zipfile(checkpoint):
+            raise ValueError(f"{exp}: missing or incomplete resume checkpoint {checkpoint}")
+        status = json.loads((root / "checkpoint_status.json").read_text())
+        if status["target_input_tokens"] != previous["target_input_tokens"]:
+            raise ValueError(f"{exp}: checkpoint belongs to a different token target")
+        checkpoints[exp] = checkpoint
+    if not checkpoints:
+        raise ValueError(f"No training checkpoints to resume under {out}")
+    return previous, checkpoints
+
+
+def _keep_resume_target(plan, previous):
+    target = previous["target_input_tokens"]
+    if plan["target_input_tokens"] < target:
+        raise ValueError(f"The new allocation fits {plan['target_input_tokens']:,} tokens; "
+                         f"resuming requires the original {target:,}-token schedule")
+    return {**plan, "capacity_before_resume": plan["target_input_tokens"],
+            "target_input_tokens": target, "optimizer_steps": previous["optimizer_steps"],
+            "warmup_steps": previous["warmup_steps"]}
+
+
+def _retained_bytes(checkpoints, parameters, snapshots, export_size):
+    retained = 0
+    for exp, resume in checkpoints.items():
+        retained += min(resume.stat().st_size, 12 * parameters[exp])
+        weights = {}
+        for path in resume.parent.glob("step_*.pt"):
+            stat = path.stat()
+            weights[(stat.st_dev, stat.st_ino)] = stat.st_size
+        retained += min(sum(weights.values()), snapshots * export_size * parameters[exp])
+    return retained
+
+
+def _check_setup(config, out, need_training, checkpoints):
     from importlib.util import find_spec
 
     from .pretrained import PARAMETERS, asset_manifest, digest
@@ -287,11 +331,14 @@ def _check_setup(config, out, need_training):
         single_param_count = sum(PARAMETERS[exp] for exp in EXPERIMENTS[:-1])
         persistent = sum(PARAMETERS.values()) * retained_per_param
         peak = max(single_param_count * (retained_per_param + 12), persistent + PARAMETERS["E4"] * 12)
+        retained = _retained_bytes(checkpoints, PARAMETERS, max_snapshots, export_size)
+        persistent -= retained
+        peak -= retained
         if free < persistent:
             raise OSError(f"{parent}: {free / 2**30:.1f} GiB free; checkpoints may require "
                           f"{persistent / 2**30:.1f} GiB before temporary writes")
         print(f"Checkpoint filesystem: {free / 2**30:.1f} GiB free, "
-              f"estimated {persistent / 2**30:.1f} GiB retained and {peak / 2**30:.1f} GiB "
+              f"estimated {persistent / 2**30:.1f} GiB additional storage and {peak / 2**30:.1f} GiB "
               f"with concurrent atomic writes.", flush=True)
         if free < peak:
             print("Available disk is below the estimated checkpoint peak.", flush=True)
@@ -319,16 +366,19 @@ def pilot(args):
     out = Path(args.out).resolve()
     config = _pilot_config(args)
     start = time.monotonic()
-    if not args.dry_run and args.stage in {"all", "preflight"}:
+    previous, checkpoints = (None, {})
+    if args.resume and not args.dry_run:
+        previous, checkpoints = _resume_plan(out)
+    if not args.dry_run and not args.resume and args.stage in {"all", "preflight"}:
         must_be_new = out if args.stage == "all" else out / "preflight"
         if must_be_new.exists() and any(must_be_new.iterdir()):
             raise FileExistsError(f"Use a fresh output directory for {args.stage}: {must_be_new}")
     if args.check:
-        _check_setup(config, out, args.stage in {"all", "train"})
+        _check_setup(config, out, args.stage in {"all", "train"}, checkpoints)
         return
     if not args.dry_run:
         _check_allocation(args.cpus_per_gpu)
-        _check_setup(config, out, args.stage in {"all", "train"})
+        _check_setup(config, out, args.stage in {"all", "train"}, checkpoints)
     report_command = [sys.executable, "-m", "fbt_kv.cli", "action=report",
                       f"report_root={out}", f"out={out / 'report'}"]
     statuses = {}
@@ -346,9 +396,18 @@ def pilot(args):
               f"evaluation and reserve {evaluation // 3600}h", flush=True)
     if not args.dry_run:
         out.mkdir(parents=True, exist_ok=True)
+        if previous is not None:
+            archive = out / "restarts" / f"before-{os.environ['SLURM_JOB_ID']}"
+            archive.mkdir(parents=True)
+            for name in ("preflight", "pilot_environment.json", "phase_status.json", "phase_events.jsonl"):
+                path = out / name
+                if path.exists():
+                    path.rename(archive / name)
+            print(f"Archived previous scheduler metadata to {archive}", flush=True)
         write_json(out / "pilot_environment.json", {"command": sys.argv, "slurm_job_id": os.getenv("SLURM_JOB_ID"),
                                                      "start_unix_seconds": time.time(),
                                                      "total_hours": args.total_hours,
+                                                     "resumed_experiments": sorted(checkpoints),
                                                      "budget_seconds": {"preflight": initial, "E0-E3": single,
                                                                         "E4": ddp, "evaluation": evaluation}})
     if args.stage in {"all", "preflight"}:
@@ -382,6 +441,8 @@ def pilot(args):
             print(f"Calibrate common N* from all E0–E4 profile.json files → {plan_file}", flush=True)
         else:
             plan = calibrate([profile_root / exp / "profile.json" for exp in EXPERIMENTS], single, ddp)
+            if previous is not None:
+                plan = _keep_resume_target(plan, previous)
             write_json(plan_file, plan)
             print(f"Calibrated N*={plan['target_input_tokens']:,} tokens: {plan_file}", flush=True)
     if args.stage in {"all", "train"}:
@@ -403,6 +464,8 @@ def pilot(args):
             remaining = ddp if n == 4 else single
             values = [*args.overrides, f"experiment={exp.lower()}", f"out={out / exp}",
                       f"training.pilot_plan={plan_file}", f"training.max_wall_seconds={remaining}"]
+            if exp in checkpoints:
+                values.append(f"training.resume={checkpoints[exp]}")
             commands.append((slurm_command(n, n * args.cpus_per_gpu, "train", values, distributed=n > 1),
                              out / "logs" / f"{exp}.log"))
         during = min(start + initial + single, time.monotonic() + single)
@@ -424,12 +487,15 @@ def main():
     parser.add_argument("--cpus-per-gpu", type=int, default=6)
     parser.add_argument("--profile-batch-tokens", type=int, help="Assert the effective calibration batch in tokens")
     parser.add_argument("--allow-small-target", action="store_true", help="Use a calibrated N* below 3M after review")
+    parser.add_argument("--resume", action="store_true", help="Reprofile in a new slot and continue saved training states")
     launch = parser.add_mutually_exclusive_group(required=True)
     launch.add_argument("--dry-run", action="store_true")
     launch.add_argument("--check", action="store_true", help="Verify model, prepared data and filesystem on CPU")
     launch.add_argument("--execute", action="store_true")
     parser.add_argument("overrides", nargs="*", help="Hydra overrides shared by all stages")
     args = parser.parse_args()
+    if args.resume and args.stage != "all":
+        parser.error("--resume is for a full pilot restart")
     if args.stage != "evaluate" and args.total_hours not in STAGE_HOURS:
         parser.error("Use --total-hours 15 or 20 for the pilot, preflight or training.")
     if not math.isfinite(args.total_hours) or args.total_hours <= 0:
