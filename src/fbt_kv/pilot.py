@@ -15,6 +15,8 @@ from pathlib import Path
 from .data import append_jsonl, write_json
 
 EXPERIMENTS = ("E0", "E1", "E2", "E3", "E4")
+# Hours for preflight, concurrent E0–E3, E4 DDP, and evaluation including report reserve.
+STAGE_HOURS = {15: (2, 8, 2, 3), 20: (2, 12, 3, 3)}
 
 
 def calibrate(files, seconds_single=43200, seconds_ddp=10800):
@@ -337,13 +339,18 @@ def pilot(args):
         if not args.dry_run:
             write_json(out / "phase_status.json", statuses)
 
-    initial = 2 * 3600
-    single = 12 * 3600
-    ddp = 3 * 3600
+    initial, single, ddp, evaluation = (hours * 3600 for hours in STAGE_HOURS.get(args.total_hours, STAGE_HOURS[20]))
+    if args.stage in {"all", "preflight", "train"}:
+        print(f"{args.total_hours:g}h pilot budget: preflight {initial // 3600}h, "
+              f"E0–E3 {single // 3600}h concurrently, E4 {ddp // 3600}h, "
+              f"evaluation and reserve {evaluation // 3600}h", flush=True)
     if not args.dry_run:
         out.mkdir(parents=True, exist_ok=True)
         write_json(out / "pilot_environment.json", {"command": sys.argv, "slurm_job_id": os.getenv("SLURM_JOB_ID"),
-                                                     "start_unix_seconds": time.time()})
+                                                     "start_unix_seconds": time.time(),
+                                                     "total_hours": args.total_hours,
+                                                     "budget_seconds": {"preflight": initial, "E0-E3": single,
+                                                                        "E4": ddp, "evaluation": evaluation}})
     if args.stage in {"all", "preflight"}:
         profile_root = out / "preflight"
         print("Preflight 0–2 h: CUDA differential tests followed by representative E0–E4 profiles", flush=True)
@@ -386,6 +393,8 @@ def pilot(args):
             if not plan_file.is_file():
                 raise FileNotFoundError(f"Missing {plan_file}")
             plan = json.loads(plan_file.read_text())
+            if (plan["seconds_single_gpu"], plan["seconds_E4"]) != (single, ddp):
+                raise ValueError(f"{plan_file} was calibrated for a different wall-time budget")
             if plan.get("warning") and not args.allow_small_target:
                 raise RuntimeError(f"{plan['warning']}. Review {plan_file} before starting training.")
         commands = []
@@ -402,7 +411,7 @@ def pilot(args):
         run(commands[4:], next_deadline)
     if args.stage in {"all", "evaluate"}:
         print("Evaluation: aligned exact 2K, synthetic, K-pass, and KV benchmarks; reserve for pending work", flush=True)
-        end = min(start + args.total_hours * 3600, time.monotonic() + 3 * 3600)
+        end = min(start + args.total_hours * 3600, time.monotonic() + evaluation)
         _eval_phase(args, out, end - 120, run)
         run([(report_command, out / "logs" / "report.log")], end - 10)
 
@@ -421,8 +430,10 @@ def main():
     launch.add_argument("--execute", action="store_true")
     parser.add_argument("overrides", nargs="*", help="Hydra overrides shared by all stages")
     args = parser.parse_args()
-    if args.stage == "all" and args.total_hours != 20:
-        parser.error("The full pilot is a 20-hour allocation. Run a separate stage for other budgets.")
+    if args.stage != "evaluate" and args.total_hours not in STAGE_HOURS:
+        parser.error("Use --total-hours 15 or 20 for the pilot, preflight or training.")
+    if not math.isfinite(args.total_hours) or args.total_hours <= 0:
+        parser.error("--total-hours must be positive and finite")
     if args.cpus_per_gpu < 1 or (args.profile_batch_tokens is not None and args.profile_batch_tokens < 1):
         parser.error("CPU count and effective token batch must be positive")
     pilot(args)

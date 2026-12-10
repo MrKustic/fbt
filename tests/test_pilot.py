@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from fbt_kv.pilot import EXPERIMENTS, calibrate, slurm_command
+from fbt_kv.pilot import EXPERIMENTS, STAGE_HOURS, calibrate, slurm_command
 
 
 def _profiles(tmp_path):
@@ -78,3 +78,13 @@ def test_parallel_slurm_steps_request_partitioned_host_memory(monkeypatch):
     ddp = slurm_command(4, 24, "train", [], distributed=True)
     assert "--mem=12G" in solo and "--gres=gpu:1" in solo
     assert "--mem=48G" in ddp and "--nproc_per_node=4" in ddp
+
+def test_15_hour_pilot_reserves_time_for_evaluation_and_recalibrates(tmp_path):
+    preflight, single, ddp, evaluation = STAGE_HOURS[15]
+    assert (preflight, single, ddp, evaluation) == (2, 8, 2, 3)
+    assert sum(STAGE_HOURS[15]) == 15
+    files = _profiles(tmp_path)
+    plan = calibrate(files, seconds_single=single * 3600, seconds_ddp=ddp * 3600)
+    assert plan["seconds_single_gpu"] == 28800
+    assert plan["seconds_E4"] == 7200
+    assert plan["target_input_tokens"] < calibrate(files)["target_input_tokens"]
