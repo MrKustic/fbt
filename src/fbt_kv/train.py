@@ -340,7 +340,14 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
         mix_counts.update(row["source"] for row in corpus.metadata[first:last])
         elapsed = prior_elapsed + time.monotonic() - start_time
         gates = [p.detach() for p in model.feedback.gates.values()]
-        if rank == 0 and (step % cfg.log_interval == 0 or cfg.profile):
+        log = step % cfg.log_interval == 0 or cfg.profile
+        gpu_memory = memory(device) if log else {}
+        if log and world > 1 and device.type == "cuda":
+            peaks = torch.tensor([gpu_memory[key] for key in ("peak_allocated_bytes", "peak_reserved_bytes")],
+                                 dtype=torch.long, device=device)
+            dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
+            gpu_memory["peak_allocated_bytes"], gpu_memory["peak_reserved_bytes"] = peaks.tolist()
+        if rank == 0 and log:
             gate_values = torch.stack(gates).cpu().tolist() if gates else []
             row = {
                 "experiment": exp, "seed": cfg.seed, "optimizer_step": step, "K": k,
@@ -354,7 +361,7 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
                 "wall_seconds": elapsed, "gpu_hours": elapsed * world / 3600 if device.type == "cuda" else 0,
                 "target_input_tokens": total_steps * batch_tokens, "source_counts": dict(mix_counts),
                 "sample_index_start": first, "next_sample_index": last,
-                "gates": dict(zip(model.feedback.gates.keys(), gate_values)), **memory(device),
+                "gates": dict(zip(model.feedback.gates.keys(), gate_values)), **gpu_memory,
             }
             append_jsonl(out / "metrics.jsonl", row)
             if cfg.profile and step > cfg.profile_warmup_steps:

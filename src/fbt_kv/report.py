@@ -41,6 +41,23 @@ def _nll(rows):
     return sum(row["nll_sum"] for row in rows) / sum(row["n_targets"] for row in rows)
 
 
+def _position_rows(examples):
+    groups = defaultdict(lambda: defaultdict(dict))
+    for row in examples:
+        key = (row["experiment"], row["mode"], row["K"], row["source"], row["prompt_length"],
+               _compatible(row))
+        for position, (nll, n) in row["position_bins"].items():
+            if n:
+                groups[key][position][row["sample_id"]] = (nll, n)
+    for (exp, mode, k, source, prompt, metadata), bins in groups.items():
+        for position, samples in sorted(bins.items(), key=lambda row: int(row[0])):
+            count = sum(value[1] for value in samples.values())
+            nll = sum(value[0] for value in samples.values())
+            yield {"experiment": exp, "mode": mode, "K": k, "source": source, "prompt_length": prompt,
+                   **dict(zip(COMPATIBILITY, metadata)), "position_start": position, "n_examples": len(samples),
+                   "n_targets": count, "nll_sum": nll, "nll": nll / count}
+
+
 def _pilot_rows(examples):
     groups = defaultdict(lambda: defaultdict(list))
     for row in examples:
@@ -150,6 +167,7 @@ def make_report(root: Path, output: Path):
     _csv(output / "paired_examples.csv", paired)
     _csv(output / "exact_vs_parallel.csv", mismatch)
     _csv(output / "eval_all.csv", eval_rows)
+    _csv(output / "eval_position_bins.csv", list(_position_rows(examples)))
     _csv(output / "time_cap_eval.csv", [row for row in eval_rows if row["checkpoint"] == "time_cap"])
     _csv(output / "benchmarks.csv", bench)
     _csv(output / "training.csv", train)
@@ -215,8 +233,17 @@ def _plots(out, train, primary, mismatch, synthetic_group, bench):
             for row in rows:
                 groups[(row["task"], row["distance"])].append(row)
             for (task, dist), values in groups.items():
-                cases.append({"experiment": exp, "task": task, "distance": dist, "n": len(values),
-                              "accuracy": sum(row["sequence_correct"] for row in values) / len(values)})
+                n = len(values)
+                correct = sum(row["sequence_correct"] for row in values)
+                accuracy = correct / n
+                z = 1.959963984540054
+                denominator = 1 + z * z / n
+                midpoint = (accuracy + z * z / (2 * n)) / denominator
+                radius = z * math.sqrt(accuracy * (1 - accuracy) / n + z * z / (4 * n * n)) / denominator
+                cases.append({"experiment": exp, "task": task, "distance": dist, "n": n,
+                              "correct": correct, "accuracy": accuracy,
+                              "wilson_95_low": max(0.0, midpoint - radius),
+                              "wilson_95_high": min(1.0, midpoint + radius)})
         _csv(out / "retrieval_distance.csv", cases)
         for task in sorted({r["task"] for r in cases}):
             plot(f"retrieval_{task}", [r for r in cases if r["task"] == task],
