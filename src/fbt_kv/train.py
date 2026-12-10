@@ -300,7 +300,7 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda i: min(1.0, (i + 1) / warmup))
     step, forward_tokens, seen_targets, prior_elapsed = 0, 0, 0, 0
     mix_counts = Counter()
-    run_id = resume["run_id"] if resume else uuid4().hex
+    run_id = (resume or {}).get("run_id") or uuid4().hex
     if resume:
         optimizer.load_state_dict(resume["optimizer"])
         schedule.load_state_dict(resume["scheduler"])

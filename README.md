@@ -78,31 +78,54 @@ srun --nodes=1 --ntasks=1 --cpus-per-task=8 --gres=gpu:2 --time=00:06:00 \
   model.attention_backend=flash_attn2
 ```
 
-## Отдельные запуски и 20 часов
+## Полный запуск на Slurm
 
-Исполняемые команды ниже выделяют четыре GPU для финального слота. `--dry-run` выводит команды и не вызывает Slurm.
+На уже подготовленном сервере используйте его проверенное окружение:
 
 ```bash
-bash scripts/run_pilot.sh --dry-run --out runs/pilot
-
-mkdir -p runs
-sbatch --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --time=02:00:00 \
-  --output=runs/preflight-%j.log scripts/preflight.sh --execute --out runs/pilot
-
-for e in e0 e1 e2 e3; do
-  bash scripts/train_slurm.sh "$e" "out=runs/pilot/${e^^}" \
-    training.pilot_plan=runs/pilot/preflight/pilot_plan.json
-done
-bash scripts/train_slurm.sh e4 out=runs/pilot/E4 \
-  training.pilot_plan=runs/pilot/preflight/pilot_plan.json
-
-sbatch --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --time=20:00:00 \
-  --output=runs/pilot-%j.log scripts/run_pilot.sh --execute --out runs/pilot
+cd ~/fbt
+export FBT_PYTHON=/data/shared/specdec_team/.venv/bin/python
+export PYTHONPATH="$PWD/.deps:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 ```
 
-Для полного запуска выберите новый `--out`. План ограничивает preflight двумя часами, E0–E3 двенадцатью часами параллельно, E4 тремя часами DDP. Для оценки предусмотрены два часа и до часа резерва. Когда этап завершается раньше, следующий может начаться сразу в пределах своего бюджета. Preflight фиксирует N* из скоростей по каждому K, доступного объёма данных и 85% временного бюджета. Основной запуск проверяет соответствие профилю. Все пять веток стартуют с одних весов SmolLM2. Время подготовки модели и корпуса следует вынести за пределы GPU-слота.
+При установке в собственный venv достаточно его активировать и оставить `FBT_PYTHON=python`. Для каждого запуска используйте новый каталог.
 
-Каждый запуск сохраняет `config.yaml`, `environment.json`, `metrics.jsonl`, `status.json`, атомарный `resume.pt` и общие снимки `step_*.pt`. `equal_tokens.pt` появляется, когда достигнут N*. Для продолжения в пределах лимита времени задайте `training.extend_to_time_cap=true`. `time_cap.pt` хранится отдельно при дополнительном или прерванном прогрессе. Модельные снимки по умолчанию экспортируются в BF16, `resume.pt` сохраняет FP32 master weights, optimizer, scheduler и RNG каждого rank. Для возобновления добавьте `training.resume=runs/pilot/E3/resume.pt` к исходной команде E3 с тем же effective batch и world size.
+```bash
+bash scripts/submit_pilot.sh --check --out runs/pilot
+bash scripts/submit_pilot.sh --dry-run --out runs/pilot
+
+# Отправляет целиком 20-часовую задачу, включая основное обучение.
+bash scripts/submit_pilot.sh --submit --out runs/pilot
+```
+
+`--check` проверяет веса и токенизатор, SHA-256 подготовленных train/eval файлов, квоты и свободное место. `--dry-run` только печатает команды. `--submit` запрашивает один узел с четырьмя GPU и 24 CPU на 20 часов. Лог Slurm будет в `runs/slurm/fbt-JOBID.log`.
+
+Внутри слота preflight запускает CUDA-проверки и измеряет E0–E3 по одному GPU и E4 через DDP на четырёх. По скоростям отдельно для K=1/2/3 и лимиту корпуса вычисляется общий бюджет N* с запасом 15%. Явно фиксируются параметры профиля, версия кода и тип GPU. При N* ниже 3 млн автоматическое обучение останавливается после калибровки для разбора throughput. Основные запуски E0–E3 идут параллельно до 12 часов, E4 занимает до 3 часов. На оценку и итоговый отчёт остаётся до 3 часов. Более раннее завершение этапов освобождает время слота.
+
+Для отдельного профиля или повторной оценки применяйте `scripts/preflight.sh` и `scripts/run_eval.sh` внутри отдельной Slurm-аллокации на четырёх GPU. С тем же `pilot_plan.json` можно запустить один эксперимент:
+
+```bash
+bash scripts/train_slurm.sh e3 out=runs/pilot/E3   training.pilot_plan=runs/pilot/preflight/pilot_plan.json
+```
+
+`equal_tokens.pt` появляется на N*. `training.extend_to_time_cap=true` позволяет продолжить до лимита и получить отдельный `time_cap.pt`. Модельные снимки по умолчанию сохраняются в BF16. Для resume используется `resume.pt` с FP32-весами, optimizer, scheduler и RNG каждого rank. Передайте `training.resume=runs/pilot/E3/resume.pt` в той же команде с исходными настройками и world size. При возобновлении в том же каталоге журнал обрезается до сохранённого шага. Если нужен новый лимит времени или повтор отдельного экспериментального этапа, запускайте его через `train_slurm.sh` с `training.max_wall_seconds`.
+
+## Текущие метрики и файлы журнала
+
+```bash
+squeue -u "$USER" -o '%.18i %.24j %.10T %.10M %b'
+tail -F runs/slurm/fbt-JOBID.log
+"$FBT_PYTHON" scripts/watch_metrics.py runs/pilot
+"$FBT_PYTHON" scripts/watch_metrics.py --once runs/pilot
+tail -n1 runs/pilot/E3/metrics.jsonl
+```
+
+- `runs/pilot/{E0..E4}/metrics.jsonl` дописывает rank 0 после optimizer step. `training.log_interval` задаёт период, по умолчанию один шаг. Объектив `loss` усредняет CE по последовательностям. `natural_nll` и `synthetic_nll` делятся на число целевых токенов соответствующего источника.
+- В строке метрик доступны K, входные и целевые токены, вычислительные forward tokens, learning rates, grad norm до clipping, текущая throughput, VRAM и feedback gates. Для DDP значения loss и NLL собираются со всех rank, а peak VRAM — максимум среди GPU. `input_tokens_per_second` учитывает все проходы K, backward и синхронизацию, измеряя скорость по уникальным входным токенам.
+- `status.json` хранит состояние запуска и причину остановки. `checkpoint_status.json` обновляется после записи очередного `resume.pt`. `config.yaml` и `environment.json` фиксируют настройки, команду, ревизии и окружение.
+- `phase_events.jsonl` записывает старты и завершения Slurm-шагов, их команды, elapsed и GPU-hours. `phase_status.json` показывает их коды выхода. `preflight/pilot_plan.json` содержит измеренные скорости и общий N*.
+- В `eval/<этап>/<эксперимент>/` доступны `eval_status.json`, отдельные примеры в `eval_examples.jsonl` и итоги в `eval_results.jsonl`. Ступени exact 16 → 32 → 64 добавляют новые примеры. Повтор этапа продолжает сохранённое вычисление. `benchmark_results.jsonl` содержит параметры и замеры KV, prefill, TTFT и decode throughput.
 
 ## Оценка, память и отчёт
 
@@ -138,4 +161,4 @@ fbt action=report report_root=runs/pilot out=runs/pilot/report
 - Slurm smoke на двух A100 выполнил два шага с accumulation, общим batch из четырёх последовательностей и записью полного checkpoint. Прошли CPU end-to-end smoke для пяти вариантов и dry run 20-часового плана.
 - CUDA-бенчмарк базовых весов с B=1 и BF16 измерил физические 80/320 MiB KV в E0 и 18.75/48.75 MiB в E3 при 2K/8K. Carry E3 занял ещё 1024 байта. Это измерение cache, дообучение в бенчмарке не выполнялось.
 
-Калибровка N* на четырёх GPU, полная подготовка FineWeb-Edu/PG-19 и сравнение качества обученных моделей остаются этапами пилота.
+Полный корпус на сервере подготовлен и проверен. Манифесты и отчёт находятся в `data/prepared/`. Максимум корпуса при батче 16 и лимите 100 млн входных токенов — 3 051 шаг. Калибровка N* на четырёх GPU и сравнение качества обученных моделей выполняются в выделенном пилотном слоте.

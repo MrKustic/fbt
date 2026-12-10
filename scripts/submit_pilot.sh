@@ -17,6 +17,9 @@ cpus=6
 for ((i=1; i<=$#; i++)); do
     value="${!i}"
     case "$value" in
+        --stage|--stage=*|--total-hours|--total-hours=*)
+            printf 'This wrapper submits the complete 20-hour pilot. Use run_pilot.sh for individual stages.\n' >&2
+            exit 2 ;;
         --cpus-per-gpu)
             next=$((i + 1))
             cpus="${!next:-}" ;;

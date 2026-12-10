@@ -271,12 +271,18 @@ def _check_setup(config, out, need_training):
         free = shutil.disk_usage(parent).free
         export_size = 2 if config.inference.dtype == "bf16" else 4
         max_snapshots = len(set(config.training.checkpoint_fractions) | {1.0}) + 1
-        persistent = sum(PARAMETERS.values()) * (12 + max_snapshots * export_size)
+        retained_per_param = 12 + max_snapshots * export_size
+        single_param_count = sum(PARAMETERS[exp] for exp in EXPERIMENTS[:-1])
+        persistent = sum(PARAMETERS.values()) * retained_per_param
+        peak = max(single_param_count * (retained_per_param + 12), persistent + PARAMETERS["E4"] * 12)
         if free < persistent:
             raise OSError(f"{parent}: {free / 2**30:.1f} GiB free; checkpoints may require "
                           f"{persistent / 2**30:.1f} GiB before temporary writes")
         print(f"Checkpoint filesystem: {free / 2**30:.1f} GiB free, "
-              f"up to {persistent / 2**30:.1f} GiB retained; atomic writes need temporary space.", flush=True)
+              f"estimated {persistent / 2**30:.1f} GiB retained and {peak / 2**30:.1f} GiB "
+              f"with concurrent atomic writes.", flush=True)
+        if free < peak:
+            print("Available disk is below the estimated checkpoint peak.", flush=True)
 
 
 def _check_allocation(cpus):
@@ -297,14 +303,15 @@ def pilot(args):
     out = Path(args.out).resolve()
     config = _pilot_config(args)
     start = time.monotonic()
+    if not args.dry_run and args.stage in {"all", "preflight"}:
+        must_be_new = out if args.stage == "all" else out / "preflight"
+        if must_be_new.exists() and any(must_be_new.iterdir()):
+            raise FileExistsError(f"Use a fresh output directory for {args.stage}: {must_be_new}")
     if args.check:
         _check_setup(config, out, args.stage in {"all", "train"})
         return
     if not args.dry_run:
         _check_allocation(args.cpus_per_gpu)
-        must_be_new = out if args.stage == "all" else out / "preflight"
-        if args.stage in {"all", "preflight"} and must_be_new.exists() and any(must_be_new.iterdir()):
-            raise FileExistsError(f"Use a fresh output directory for {args.stage}: {must_be_new}")
         _check_setup(config, out, args.stage in {"all", "train"})
     report_command = [sys.executable, "-m", "fbt_kv.cli", "action=report",
                       f"report_root={out}", f"out={out / 'report'}"]
