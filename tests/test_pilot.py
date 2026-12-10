@@ -11,10 +11,11 @@ def _profiles(tmp_path):
         path = tmp_path / f"{exp}.json"
         data = {
             "experiment": exp, "world_size": 4 if exp == "E4" else 1, "status": "success",
-            "device": "cuda:0", "seed": 42, "manifest_sha256": "a", "revision": "b",
-            "batch_tokens": 32768, "available_tokens": 100_000_000, "dtype": "bf16",
-            "seq_len": 2048, "global_batch_sequences": 16, "attention_backend": "flash_attn2",
-            "far_backend": "far_direct", "k3_per_block": 1,
+            "manifest_sha256": "a", "revision": "b",
+            "batch_tokens": 32768, "available_tokens": 100_000_000,
+            "runtime": {"gpu": "NVIDIA A100-SXM4-80GB", "gpu_memory_bytes": 85_899_345_920},
+            "protocol": {"training": {"warmup_fraction": .02, "fixed_k": None, "k3_per_block": 1,
+                                      "target_max_input_tokens": 100_000_000}},
             "step_seconds_by_k": {"1": 10} if exp in {"E0", "E1"} else
             {"2": 18, "3": 28} if exp != "E4" else {"2": 5, "3": 7},
         }
@@ -49,3 +50,22 @@ def test_console_entry_can_load_packaged_hydra_configs():
     result = subprocess.run(invocation, check=True, capture_output=True, text=True)
     assert "id: E3" in result.stdout
     assert "feedback: far" in result.stdout
+
+
+
+def test_pilot_rejects_mismatched_training_settings(tmp_path):
+    paths = _profiles(tmp_path)
+    data = json.loads(paths[-1].read_text())
+    data["protocol"]["training"]["k3_per_block"] = 2
+    paths[-1].write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="training protocol"):
+        calibrate(paths)
+
+
+def test_pilot_requires_measured_slowest_k(tmp_path):
+    paths = _profiles(tmp_path)
+    data = json.loads(paths[-1].read_text())
+    del data["step_seconds_by_k"]["3"]
+    paths[-1].write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="K=3"):
+        calibrate(paths)

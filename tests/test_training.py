@@ -79,6 +79,10 @@ def test_schedule_and_resume_match(tmp_path):
     train(cfg)
     cfg.out = str(part)
     train(cfg, stop_after_steps=1)
+    recent = json.loads((part / "metrics.jsonl").read_text())
+    with (part / "metrics.jsonl").open("a") as stream:
+        stream.write(json.dumps({**recent, "optimizer_step": 2, "next_sample_index": 99}) + "\n")
+        stream.write('{"optimizer_step":')
     cfg.training.resume = str(part / "resume.pt")
     train(cfg)
     a, b = [torch.load(out / "equal_tokens.pt", weights_only=True) for out in (full, part)]
@@ -87,3 +91,4 @@ def test_schedule_and_resume_match(tmp_path):
     history = [json.loads(line) for line in (part / "metrics.jsonl").read_text().splitlines()]
     assert [row["next_sample_index"] for row in history] == [4, 8]
     assert history[1]["input_tokens_seen"] == 192
+    assert history[0]["run_id"] == history[1]["run_id"]
