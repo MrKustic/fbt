@@ -150,14 +150,21 @@ def _run(commands, deadline, dry_run, events=None):
 def _eval_checkpoints(out, dry_run):
     if dry_run:
         return {exp: out / exp / "equal_tokens.pt" for exp in EXPERIMENTS}
-    steps = [{path.stem for path in (out / exp).glob("step_*.pt")} for exp in EXPERIMENTS]
+    steps = [
+        {path.name for path in (out / exp).glob("step_*.pt")
+         if path.is_file() and path.stem.removeprefix("step_").isdigit()}
+        for exp in EXPERIMENTS
+    ]
     common = set.intersection(*steps)
     if common:
-        tag = max(common)
-        return {exp: out / exp / ("equal_tokens.pt" if (out / exp / "equal_tokens.pt").exists()
-                                  and (out / exp / tag).samefile(out / exp / "equal_tokens.pt")
-                                  else tag + ".pt") for exp in EXPERIMENTS}
-    return {exp: path for exp in EXPERIMENTS if (path := out / exp / "equal_tokens.pt").exists()}
+        filename = max(common, key=lambda name: int(name.removeprefix("step_").removesuffix(".pt")))
+        selected = {}
+        for exp in EXPERIMENTS:
+            checkpoint = out / exp / filename
+            equal_tokens = out / exp / "equal_tokens.pt"
+            selected[exp] = equal_tokens if equal_tokens.is_file() and checkpoint.samefile(equal_tokens) else checkpoint
+        return selected
+    return {exp: path for exp in EXPERIMENTS if (path := out / exp / "equal_tokens.pt").is_file()}
 
 
 def _evaluate_commands(args, phase_out, eval_options, action, checkpoints):
@@ -170,6 +177,17 @@ def _evaluate_commands(args, phase_out, eval_options, action, checkpoints):
 
 def _eval_phase(args, out, deadline, run):
     checkpoints = _eval_checkpoints(out, args.dry_run)
+    if args.exact_only:
+        if set(checkpoints) != set(EXPERIMENTS):
+            raise FileNotFoundError("Exact comparison requires saved checkpoints for all five experiments")
+        for suite, extra in (("natural", []), ("synthetic", ["inference.greedy_limit=64"])):
+            options = ["inference.mode=exact", "inference.split=test", "inference.length=2048",
+                       "inference.offset=0", "inference.limit=64", f"inference.suite={suite}", *extra]
+            jobs = list(_evaluate_commands(args, out / "eval" / f"test_exact_{suite}_2k",
+                                           options, "evaluate", checkpoints))
+            for start in range(0, len(jobs), 4):
+                run(jobs[start:start + 4], deadline)
+        return
     tiers = [
         ("natural_exact_16", "evaluate", ["inference.limit=16"]),
         ("synthetic_exact", "evaluate", ["inference.suite=synthetic", "inference.limit=64",
@@ -385,12 +403,13 @@ def pilot(args):
     report_command = [sys.executable, "-m", "fbt_kv.cli", "action=report",
                       f"report_root={out}", f"out={out / 'report'}"]
     statuses = {}
-    events = None if args.dry_run else out / "phase_events.jsonl"
+    phase_prefix = "exact_eval" if args.exact_only else "phase"
+    events = None if args.dry_run else out / f"{phase_prefix}_events.jsonl"
 
     def run(commands, deadline):
         statuses.update(_run(commands, deadline, args.dry_run, events))
         if not args.dry_run:
-            write_json(out / "phase_status.json", statuses)
+            write_json(out / f"{phase_prefix}_status.json", statuses)
 
     initial, single, ddp, evaluation = (hours * 3600 for hours in STAGE_HOURS.get(args.total_hours, STAGE_HOURS[20]))
     if args.stage in {"all", "preflight", "train"}:
@@ -407,7 +426,8 @@ def pilot(args):
                 if path.exists():
                     path.rename(archive / name)
             print(f"Archived previous scheduler metadata to {archive}", flush=True)
-        write_json(out / "pilot_environment.json", {"command": sys.argv, "slurm_job_id": os.getenv("SLURM_JOB_ID"),
+        environment_file = "exact_eval_environment.json" if args.exact_only else "pilot_environment.json"
+        write_json(out / environment_file, {"command": sys.argv, "slurm_job_id": os.getenv("SLURM_JOB_ID"),
                                                      "start_unix_seconds": time.time(),
                                                      "total_hours": args.total_hours,
                                                      "resumed_experiments": sorted(checkpoints),
@@ -480,6 +500,8 @@ def pilot(args):
         end = min(start + args.total_hours * 3600, time.monotonic() + evaluation)
         _eval_phase(args, out, end - 120, run)
         run([(report_command, out / "logs" / "report.log")], end - 10)
+        if args.exact_only and not args.dry_run and any(code != 0 for code in statuses.values()):
+            raise RuntimeError(f"Exact evaluation incomplete; see {out / 'exact_eval_status.json'}")
 
 
 def main():
@@ -490,6 +512,8 @@ def main():
     parser.add_argument("--cpus-per-gpu", type=int, default=6)
     parser.add_argument("--profile-batch-tokens", type=int, help="Assert the effective calibration batch in tokens")
     parser.add_argument("--allow-small-target", action="store_true", help="Use a calibrated N* below 3M after review")
+    parser.add_argument("--exact-only", action="store_true",
+                        help="Evaluate all five saved checkpoints on the full exact 2K test sets")
     parser.add_argument("--resume", action="store_true", help="Reprofile in a new slot and continue saved training states")
     launch = parser.add_mutually_exclusive_group(required=True)
     launch.add_argument("--dry-run", action="store_true")
@@ -497,6 +521,8 @@ def main():
     launch.add_argument("--execute", action="store_true")
     parser.add_argument("overrides", nargs="*", help="Hydra overrides shared by all stages")
     args = parser.parse_args()
+    if args.exact_only and args.stage != "evaluate":
+        parser.error("--exact-only requires --stage evaluate")
     if args.resume and args.stage != "all":
         parser.error("--resume is for a full pilot restart")
     if args.stage != "evaluate" and args.total_hours not in STAGE_HOURS:

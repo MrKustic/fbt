@@ -1,8 +1,9 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from fbt_kv.pilot import EXPERIMENTS, STAGE_HOURS, _keep_resume_target, calibrate, slurm_command
+from fbt_kv.pilot import EXPERIMENTS, STAGE_HOURS, _eval_checkpoints, _eval_phase, _keep_resume_target, calibrate, slurm_command
 
 
 def _profiles(tmp_path):
@@ -99,3 +100,30 @@ def test_resume_preserves_original_token_schedule(tmp_path):
     assert resumed["warmup_steps"] == previous["warmup_steps"]
     with pytest.raises(ValueError, match="resuming requires"):
         _keep_resume_target(previous, faster_slot)
+
+
+def test_eval_resolves_the_common_pt_checkpoint_and_its_equal_tokens_alias(tmp_path):
+    for exp in EXPERIMENTS:
+        folder = tmp_path / exp
+        folder.mkdir()
+        (folder / "step_2.pt").touch()
+        checkpoint = folder / "step_10.pt"
+        checkpoint.touch()
+        if exp == "E0":
+            (folder / "step_11.pt").touch()
+        if exp != "E4":
+            (folder / "equal_tokens.pt").hardlink_to(checkpoint)
+    selected = _eval_checkpoints(tmp_path, dry_run=False)
+    assert selected["E4"] == tmp_path / "E4" / "step_10.pt"
+    assert all(selected[exp] == tmp_path / exp / "equal_tokens.pt" for exp in EXPERIMENTS[:-1])
+
+
+def test_exact_only_evaluation_uses_the_two_full_test_sets(tmp_path):
+    args = SimpleNamespace(dry_run=True, exact_only=True, cpus_per_gpu=6, overrides=[])
+    commands = []
+    _eval_phase(args, tmp_path, 0, lambda batch, deadline: commands.extend(cmd for cmd, _ in batch))
+    assert len(commands) == 10
+    for cmd in commands:
+        assert {"action=evaluate", "inference.mode=exact", "inference.split=test",
+                "inference.length=2048", "inference.limit=64"} <= set(cmd)
+    assert sum("inference.greedy_limit=64" in cmd for cmd in commands) == 5

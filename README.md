@@ -150,6 +150,16 @@ srun --gres=gpu:1 --time=00:10:00 fbt action=benchmark "${COMMON[@]}" \
 fbt action=report report_root=runs/pilot out=runs/pilot/report
 ```
 
+Отдельная exact-оценка всех пяти сохранённых чекпоинтов на полных наборах test 2K запускается через Slurm:
+
+```bash
+sbatch --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --mem=96G --time=02:00:00 \
+  --output=runs/slurm/fbt-exact-%j.log scripts/run_eval.sh --execute --exact-only \
+  --total-hours 2 --out runs/pilot inference.batch_size=16
+```
+
+Эта команда использует 64 естественных окна и 64 синтетических примера на эксперимент. Для всех синтетических примеров пишет teacher-forced и greedy точность полного ответа.
+
 В exact teacher-forced replay состояние сбрасывается перед каждым batch. `inference.mode=grid` оценивает K=1,2,3,4,8 для feedback-экспериментов. `inference.mode=approx` оценивает хвост после `inference.prompt_length`. `inference.length=4096` или 8192 использует соответствующий набор natural. При оценке снимков backend и FAR наследуются от обучения. Опция `inference.override_backend=true` разрешает явный диагностический override. Greedy для synthetic сравнивает ID ответа с завершающей точкой и берёт предписанное число токенов для примера. Режимы оценки записываются отдельно.
 
 Бенчмарк использует фиксированные токены, CUDA synchronization, warmup и повторы. Вывод содержит время prefill, TTFT до первого argmax, throughput последующего декодирования, выделенные/занятые байты KV, carry и статистику CUDA allocator. Для capacity 8192 prompt по умолчанию содержит 8160 токенов, затем декодируются 32. Отчёт использует общую ступень сохранения и пересечение ID E0–E4 для сравнения exact 2K. В отдельные CSV входят результаты на time cap, paired NLL, exact–K mismatch и бенчмарки. Отсутствующие измерения отображаются как `NA`.
