@@ -65,15 +65,25 @@ def calibrate(files, seconds_single=43200, seconds_ddp=10800):
             "profiles": profiles}
 
 
+def _step_memory_gib():
+    value = int(os.getenv("FBT_STEP_MEMORY_GIB", "12"))
+    if value < 1:
+        raise ValueError("FBT_STEP_MEMORY_GIB must be positive")
+    return value
+
+
+def _step_resources(gpus, cpus):
+    return ["srun", "--exact", "--exclusive", "--nodes=1", "--ntasks=1",
+            f"--cpus-per-task={cpus}", f"--gres=gpu:{gpus}", f"--mem={gpus * _step_memory_gib()}G",
+            "--kill-on-bad-exit=1"]
+
+
 def slurm_command(gpus, cpus, action, overrides, *, distributed=False):
     runner = [sys.executable]
     if distributed:
         runner += ["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={gpus}"]
     runner += ["-m", "fbt_kv.cli", f"action={action}", *overrides]
-    return [
-        "srun", "--exact", "--exclusive", "--nodes=1", "--ntasks=1",
-        f"--cpus-per-task={cpus}", f"--gres=gpu:{gpus}", "--kill-on-bad-exit=1", *runner,
-    ]
+    return [*_step_resources(gpus, cpus), *runner]
 
 
 def _run(commands, deadline, dry_run, events=None):
@@ -297,6 +307,10 @@ def _check_allocation(cpus):
     allocated_cpus = os.getenv("SLURM_CPUS_PER_TASK")
     if allocated_cpus and int(allocated_cpus) < 4 * cpus:
         raise ValueError(f"The pilot needs at least {4 * cpus} CPUs in this allocation")
+    allocated_memory = os.getenv("SLURM_MEM_PER_NODE", "")
+    total_gib = 4 * _step_memory_gib()
+    if allocated_memory.isdigit() and 0 < int(allocated_memory) < 1024 * total_gib:
+        raise ValueError(f"Slurm allocation must provide at least {total_gib} GiB host RAM for concurrent steps")
 
 
 def pilot(args):
@@ -334,8 +348,7 @@ def pilot(args):
         profile_root = out / "preflight"
         print("Preflight 0–2 h: CUDA differential tests followed by representative E0–E4 profiles", flush=True)
         asset = config.model.local_model_path
-        smoke_test = ["srun", "--exact", "--exclusive", "--nodes=1", "--ntasks=1",
-                      f"--cpus-per-task={args.cpus_per_gpu}", "--gres=gpu:1", "--kill-on-bad-exit=1",
+        smoke_test = [*_step_resources(1, args.cpus_per_gpu),
                       "env", "FBT_REQUIRE_CUDA=1", "FBT_REAL_GPU=1", f"FBT_MODEL_PATH={asset}",
                       sys.executable, "-m", "pytest", "-q", "-rs", "tests/test_cuda.py"]
         smoke_log = profile_root / "cuda_tests.log"

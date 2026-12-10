@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from fbt_kv.pilot import EXPERIMENTS, calibrate
+from fbt_kv.pilot import EXPERIMENTS, calibrate, slurm_command
 
 
 def _profiles(tmp_path):
@@ -69,3 +69,12 @@ def test_pilot_requires_measured_slowest_k(tmp_path):
     paths[-1].write_text(json.dumps(data))
     with pytest.raises(ValueError, match="K=3"):
         calibrate(paths)
+
+
+
+def test_parallel_slurm_steps_request_partitioned_host_memory(monkeypatch):
+    monkeypatch.setenv("FBT_STEP_MEMORY_GIB", "12")
+    solo = slurm_command(1, 6, "train", [])
+    ddp = slurm_command(4, 24, "train", [], distributed=True)
+    assert "--mem=12G" in solo and "--gres=gpu:1" in solo
+    assert "--mem=48G" in ddp and "--nproc_per_node=4" in ddp
