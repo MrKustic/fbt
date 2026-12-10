@@ -1,6 +1,7 @@
 defaults:
   - experiment: e0
   - _self_
+  - override hydra/job_logging: stdout
 
 action: train
 out: runs/fbt
@@ -103,6 +104,3 @@ hydra:
   output_subdir: null
   job:
     chdir: false
-  job_logging:
-    root:
-      handlers: [console]
