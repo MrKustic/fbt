@@ -9,6 +9,14 @@ def is_scratch(config):
     return config.get("profile") == "scratch135"
 
 
+def is_temporal(config):
+    return config.get("profile") == "temporal135"
+
+
+def uses_packed_corpus(config):
+    return is_scratch(config) or is_temporal(config)
+
+
 def save_config(config, path):
     Path(path).write_text(OmegaConf.to_yaml(config, resolve=True))
 
@@ -30,7 +38,15 @@ def training_protocol(config):
             "model": {key: model[key] for key in model_keys}}
 
 
+TEMPORAL_IDS = ("T0", "T1", "T2", "T4", "T6")
+
+
 def validate_experiment(config):
+    if is_temporal(config):
+        if (config.experiment.id not in TEMPORAL_IDS or config.model.global_layers_1based != "all"
+                or config.model.feedback_mode != "none" or config.model.tiny):
+            raise ValueError("Temporal requires T0/T1/T2/T4/T6 with all-global attention and no legacy feedback")
+        return
     if config.model.tiny:
         return
     exp = config.experiment.id
@@ -49,13 +65,26 @@ def validate_experiment(config):
 
 def validate(config):
     t = config.training
-    if config.experiment.id not in {"E0", "E1", "E2", "E3", "E4"}:
+    if is_temporal(config):
+        validate_experiment(config)
+        if config.experiment.id == "T0":
+            if (t.fixed_k, t.grad_passes) != (1, 1):
+                raise ValueError("T0 requires K=G=1")
+        elif type(t.fixed_k) is not int or type(t.grad_passes) is not int or not 2 <= t.grad_passes <= t.fixed_k:
+            raise ValueError("Temporal requires 2 <= G <= K")
+        if (t.init_checkpoint or config.data.exclude_train_dir or
+                min(t.tr_read_lr, t.tr_gain_lr, t.tr_matrix_lr, t.tr_delta_lr,
+                    t.quick_dev_windows, t.diagnostic_interval) <= 0):
+            raise ValueError("Invalid temporal initialization, LR or diagnostics")
+        if config.inference.intervention not in {"none", "carry_off", "delta_off"}:
+            raise ValueError("Unknown temporal intervention")
+    elif config.experiment.id not in {"E0", "E1", "E2", "E3", "E4"}:
         raise ValueError("Select one of the experiment=e0..e4 Hydra groups")
     if t.device not in {"cpu", "cuda"}:
         raise ValueError("Select device cpu or cuda")
     if config.action == "train" or is_scratch(config):
         validate_experiment(config)
-    if t.grad_passes != 1 or not 0 <= t.k3_per_block <= 10:
+    if not is_temporal(config) and (t.grad_passes != 1 or not 0 <= t.k3_per_block <= 10):
         raise ValueError("The pilot uses one differentiable pass with a 10-step K schedule")
     if min(t.seq_len, t.global_batch_sequences, t.micro_batch_sequences, t.log_interval) < 1:
         raise ValueError("Sequence length, batch sizes and log interval must be positive")
@@ -65,13 +94,13 @@ def validate(config):
         raise ValueError("Feedback training requires K>=2 so P, U and gates receive a gradient")
     if not 0 <= t.warmup_fraction <= 1 or t.profile_warmup_steps < 0:
         raise ValueError("Invalid warmup, token cap or profile warmup count")
-    if is_scratch(config):
+    if uses_packed_corpus(config):
         from .budget import budget_for
 
         if (config.model.tiny or config.data.tiny or t.pilot_plan is not None or t.profile
                 or t.extend_to_time_cap or t.target_max_input_tokens is not None
                 or t.lr_backbone is not None or t.lr_feedback is not None):
-            raise ValueError("scratch135 requires its own budget and LR settings without tiny, pilot or wall-time extension")
+            raise ValueError("Packed training requires its own budget and LR settings without tiny, pilot or wall-time extension")
         budget_for(t)
         if not (0 <= t.decay_fraction <= 1 and 0 < t.min_lr_ratio <= 1
                 and t.peak_lr > 0 and t.feedback_lr_multiplier > 0
@@ -85,7 +114,7 @@ def validate(config):
         if config.action in {"train", "check"} and t.seq_len > 512 and (
             t.device != "cuda" or t.dtype != "bf16" or config.model.attention_backend != "flash_attn2"
         ):
-            raise ValueError("Scratch training at long context requires CUDA BF16 with FlashAttention 2")
+            raise ValueError("Training at long context requires CUDA BF16 with FlashAttention 2")
     elif t.target_max_input_tokens < 1 or not t.warmup_fraction:
         raise ValueError("Invalid pilot token cap")
     if not 0 <= t.save_margin_seconds < t.max_wall_seconds:

@@ -1,5 +1,7 @@
 # FBT / Hybrid KV-cache
 
+[Temporal Residual на SmolLM2-135M Base, T0–T6](#temporal135) · [Обучение 135M с нуля](#smollm2-135m-с-нуля)
+
 В профиле пилота E0–E4 сравнивают латентную обратную связь при сокращении KV-cache на SmolLM2-360M. Все варианты используют одни pretrained Llama-блоки, RoPE, токенизатор и связанный embedding / LM head.
 
 | Hydra | Глобальные / локальные слои | Обратная связь | Trainable параметры |
@@ -387,3 +389,120 @@ DDP=("$FBT_PYTHON" -m torch.distributed.run --standalone --nproc-per-node=2 -m f
 OMP_NUM_THREADS=1 "${DDP[@]}" action=train "${SMOKE[@]}" out=runs/s135/ddp-smoke training.stop_after_steps=1
 OMP_NUM_THREADS=1 "${DDP[@]}" action=train "${SMOKE[@]}" out=runs/s135/ddp-smoke training.resume=runs/s135/ddp-smoke/resume.pt
 ```
+
+<a id="temporal135"></a>
+## Temporal Residual на SmolLM2-135M Base
+
+В профиле `temporal135` все пять моделей дообучаются с одних [весов Base](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/4e53f736cbb20a9a0f56b4c4bf378d9f306ff915). T0 тоже проходит весь бюджет. T1 и T2 адаптируют механизмы [The Temporal Residual](https://arxiv.org/abs/2611.29843). T4 и T6 проверяют гипотезу о вкладе трёх групп блоков. Модель, данные, длина контекста и режим обучения отличаются от статьи.
+
+| Hydra | Carry следующей позиции | Уникальных параметров | K / G |
+|---|---|---:|---:|
+| t0 | Нет, обычная Llama | 134 515 008 | 1 / 1 |
+| t1 | φ(B) | 134 515 764 | 4 / 2 |
+| t2 | φ(WB) | 134 847 540 | 4 / 2 |
+| t4 | φ(B + P) | 134 517 492 | 4 / 2 |
+| t6 | φ(W(B + P)) | 134 849 268 | 4 / 2 |
+
+Каждый из 60 подслоёв читает смесь старых A и B до штатной нормализации. Один выход y прибавляется к A и с множителем s к B. В LM head идёт только нормированный A. Коэффициенты чтения начинаются с (1, 0), s с 1. Поправка P суммирует поканально взвешенные разности A между embedding и выходами блоков 10, 20, 30 до финальной нормы. Разности вычисляются в FP32. Начальные δ и M в W = I + M нулевые. φ применяет RMS-нормализацию с ε=1e−5 и обучаемым gain, инициализированным RMS исходного embedding.
+
+У TR перенос между проходами сдвигается на один токен с нулём слева. Первые два прохода идут без графа, градиент из четвёртого проходит через carry третьего. Каждый пример начинается с нулевого состояния. При exact replay нужен один проход на токен, все 30 слоёв хранят полный causal KV с GQA 9Q/3KV и RoPE. Дополнительный постоянный carry на последовательность занимает 1152 байта в BF16 или 2304 в FP32. Обучение также расходует память на активации. Parallel prefill с продолжением использует KV и последний carry финального прохода, это приближение.
+
+### Подготовка и проверка
+
+Работайте из корня checkout с этим профилем. На сервере отдельная копия находится в `/home/nzibnickij/fbt-tr135`. При установке в основной checkout используйте `/home/nzibnickij/fbt`. Для новой среды см. раздел установки выше.
+
+```bash
+cd /home/nzibnickij/fbt-tr135
+export FBT_PYTHON=/data/shared/specdec_team/.venv/bin/python
+export PYTHONPATH="$PWD/.deps:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+TR=("$FBT_PYTHON" -m fbt_kv.cli --config-name temporal135)
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"${TR[@]}" action=prepare_model prepare.source=/data/shared/hf/SmolLM2-135M
+"${TR[@]}" action=verify_data
+bash scripts/temporal_135m.sh --help
+ARGS=(--variants t0,t1,t2,t4,t6 --gpus 4 --minutes 1200 --budget auto --out runs/tr135/series01)
+bash scripts/temporal_135m.sh --check "${ARGS[@]}"
+bash scripts/temporal_135m.sh --dry-run "${ARGS[@]}"
+```
+
+Альтернатива локальному импорту при доступе к HF — `env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE "${TR[@]}" action=prepare_model`. Только явная подготовка может скачать файлы. Проверяются SHA-256 всех файлов, включая `80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1` для model.safetensors. В `data/assets/temporal135` публикуется отдельный каталог с манифестом. Повторный запуск проверяет уже установленную копию.
+
+`data/prepared/s135-fw-1000000000-fc9850df` открывается через PackedCorpus только для чтения. В нём 999 817 216 train-позиций и по 768 окон dev и test. На окно приходится 2049 ID с шагом 2048 и одним сдвигом labels, все 2048 целей участвуют в CE. Внутренний EOS сохраняет непрерывный поток. Порядок окон одинаков, без повторного обхода и без пропуска данных после профиля. Проверяются ревизии, BPE, размеры, хеши и разбиение документов. Пересечение с исходным pretraining SmolLM2 неизвестно.
+
+### Серия в Slurm
+
+Одна подача после проверки. Один узел, одна задача Slurm, 24 CPU, 96 GiB RAM, 4 GPU, 1200 минут суммарно. Варианты идут последовательно. Внутри каждого этапа один srun запускает один torchrun с четырьмя процессами.
+
+```bash
+bash scripts/temporal_135m.sh --submit "${ARGS[@]}"
+```
+
+Автоплан измеряет каждый вариант заново с Base, FA2, BF16 autocast и activation checkpointing. После 5 прогревочных и 20 измеряемых обновлений берётся скорость входных токенов узла по среднему времени самого медленного rank на каждом шаге. В `profiles/T6/seed42/profile.json` и аналогах есть n, P50/P90, VRAM и скорость. Время подготовки и профиля уже вычтено из общего слота. Для кандидатов 500M, 250M, 200M, 100M прогноз равен сумме effective / скорость по вариантам, делённой на (1 − резерв), плюс час на оценку. Резерв от 15% увеличивается при больших измеренных накладных расходах. Стоимость dev, сохранений, K8 и exact заранее неизвестна. Час на оценку — допущение. Если 100M не помещаются, останутся профили и статус insufficient_time. Можно выбрать отдельные слоты с общим фиксированным бюджетом.
+
+План, настройки, замеры и прогнозы записываются в `series_plan.json`. У каждого реального запуска свежие веса, оптимизатор, RNG и курсор. Заранее заданные `--tokens` никогда автоматически не уменьшаются из-за времени. Без `--budget auto` или `--tokens` запрошено 250M. Для запуска одного варианта замените t4 на t0, t1, t2 или t6 и выберите новый путь. Доступны 1, 2 или 4 GPU, а также `--partition`, `--gres gpu:a100` и `--mem 128G`.
+
+```bash
+bash scripts/temporal_135m.sh --dry-run --variants t4 --gpus 4 --minutes 1200 --tokens 250000000 --out runs/tr135/t4-fixed
+bash scripts/temporal_135m.sh --submit --variants t4 --gpus 1 --minutes 1200 --tokens 250000000 --seed 43 --out runs/tr135/t4-seed43
+```
+
+Внутри уже полученной аллокации на четыре GPU можно выполнить `bash scripts/temporal_135m.sh --run "${ARGS[@]}"` без sbatch. Для отдельного профиля и последующего запуска в той же или новой подходящей аллокации используйте эти команды по очереди.
+
+```bash
+P=(--variants t0,t1,t2,t4,t6 --gpus 4 --budget auto --out runs/tr135/profile01)
+bash scripts/temporal_135m.sh --profile "${P[@]}" --minutes 60
+bash scripts/temporal_135m.sh --run --resume "${P[@]}" --minutes 1200
+```
+
+При OOM запустите новую серию и профиль с `--micro 2` в новом каталоге. При четырёх GPU накопление вырастет с 4 до 8. Сохраняйте одинаковую геометрию в сравниваемых запусках. Для partial используйте исходный набор аргументов с `--resume`. Завершённые модели пропускаются. Для pending после завершения обучения достаточно отдельного этапа оценки. Он восстанавливает список вариантов и seed из плана, GPU для оценки можно сменить. Во время активного запуска смотрите журналы, команду отчёта выполняйте после освобождения каталога.
+
+```bash
+squeue -u "$USER" -o "%.18i %.15j %.8T %.10M %.10l %R"
+ROOT=runs/tr135/series01
+cat "$ROOT/series_status.json"
+tail -n 20 "$ROOT"/slurm/*.log
+tail -F "$ROOT/runs/T0/seed42/metrics.jsonl"
+
+# Выберите действие для текущего состояния серии
+bash scripts/temporal_135m.sh --submit --resume "${ARGS[@]}"
+bash scripts/temporal_135m.sh --submit-eval --gpus 4 --minutes 120 --out runs/tr135/series01
+bash scripts/temporal_135m.sh --report --out runs/tr135/series01
+```
+
+### Протокол, метрики и оценка
+
+На шаг приходится 64 × 2048 = 131 072 входных токена. При 250M получаем 1907 шагов, 249 954 304 токена на модель, 58 шагов разогрева и 382 шага cosine decay. Для пяти моделей это 1 249 771 520 входных позиций и 4 249 223 168 forward-token evaluations без повторного вычисления активаций. FLOPs и backward этим счётчиком не измеряются. Запрос ровно 1 млрд превышает ёмкость текущего корпуса на один полный batch после округления.
+
+Все веса и AdamW в FP32, β=(0.9, 0.95), ε=1e−8, clipping 1.0, decay 0.1 только на матрицах backbone. Peak LR для backbone, rA/rB/s и γ равны 8e−6, 1e−2, 3e−4 по мотивам приложения A. Для M и δ выбраны 3e−4 и 1e−3, Hydra overrides `training.tr_matrix_lr` и `training.tr_delta_lr`. Эти два LR, размер batch и cosine вместо square-root decay — решения пилота. Разогрев 3%, плато, последние 20% до 1% peak. Подбирайте настройки по dev.
+
+В `runs/T6/seed42` и аналогах лежат config.yaml, environment.json, status.json и metrics.jsonl. На шаге 0 записан исходный dev, дальше — train NLL, LR групп, норма до clipping и доля clipping, счётчики токенов, время, скорость и память. Поле tr содержит диагностику потоков и градиентов на первом, каждом сотом и последнем шаге. Dev каждые 500 шагов на первых 128 окнах, в конце на всём split с отдельным quick_nll на тех же 128. Resume сохраняется каждые 250 шагов и при мягкой остановке. Снимки на 25/50/75/100%, финальный equal_tokens.pt и промежуточный time_cap.pt при неполном запуске. За 240 с до лимита Slurm запрашивает остановку, тренер также оставляет 180 с на сохранение. После принудительного SIGKILL доступен только последний полностью записанный снимок.
+
+После обучения идёт оценка по окнам в `eval/` с продолжением по sample ID. На dev сравниваются K=2/4/8, на полном test основной показатель — NLL при K=8, T0 всегда K=1. Exact на первых 8 общих test-окнах сравнивается с параллельными проходами на тех же позициях. При смене знака или расхождении от половины эффекта планируется расширение до 32 окон. Можно сразу указать `--exact 32`. Режимы carry_off и delta_off проверяют вмешательство в обученную модель на dev. Carry_off сохраняет обновления B внутри позиции.
+
+В `report/` лежат comparison.csv, paired_deltas.csv и comparison.md. Главные контрасты T4−T1 и T6−T2, отрицательная ΔNLL означает улучшение. Пересчёт PPL даёт exp(NLL). На полном test считаются 95% парные интервалы по соседним блокам из восьми окон, 2000 повторов с seed 42. Для малой exact-выборки приведены число окон и парные разности. По parallel нельзя уверенно судить об exact decode. Один seed не оценивает разброс между запусками, малые эффекты стоит перепроверить на других seeds и другом сегменте train. NLL на FineWeb не измеряет reasoning.
+
+Примеры независимой диагностики после обучения. Синтетика использует уже подготовленный набор при совпадении хеша BPE и допустимых ID. Она не участвует в выборе бюджета.
+
+```bash
+CKPT=runs/tr135/series01/runs/T6/seed42/equal_tokens.pt
+GPU=(srun --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=6 --mem=32G --time=60)
+T6=("${TR[@]}" experiment=t6 "inference.checkpoint=$CKPT")
+"${GPU[@]}" "${T6[@]}" action=evaluate inference.split=test inference.mode=exact inference.limit=8 out=runs/tr135/check-t6
+"${GPU[@]}" "${T6[@]}" action=evaluate inference.suite=synthetic data.diagnostic_dir=data/prepared inference.mode=exact inference.greedy_limit=8 out=runs/tr135/retrieval-t6
+"${GPU[@]}" "${T6[@]}" action=generate 'inference.prompt=Once upon a time' inference.generation_tokens=32
+"${GPU[@]}" "${T6[@]}" action=benchmark inference.mode=parallel inference.k=8 inference.batch_size=1 out=runs/tr135/bench-t6
+```
+
+### Короткие тесты
+
+```bash
+export OMP_NUM_THREADS=2
+"$FBT_PYTHON" -m pytest -q tests/test_temporal.py::test_cycle tests/test_temporal.py::test_two_rank
+export FBT_TR_ASSETS="$PWD/data/assets/temporal135"
+"$FBT_PYTHON" -m pytest -q -ra tests/test_temporal.py tests/test_temporal_series.py
+export FBT_REAL_TR_GPU=1
+srun --nodes=1 --ntasks=1 --cpus-per-task=12 --mem=64G --gres=gpu:2 --time=00:20:00 \
+  "$FBT_PYTHON" -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q -s tests/test_temporal_cuda.py
+```
+
+Первые две команды pytest работают на CPU. Переменная FBT_TR_ASSETS включает проверку опубликованных весов. Последняя команда отдельно проверяет CUDA, BF16, FA2, T=2048, DDP, обновления и VRAM для T0 и T6.

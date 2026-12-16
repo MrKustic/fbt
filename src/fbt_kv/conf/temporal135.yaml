@@ -1,0 +1,35 @@
+defaults:
+  - scratch135
+  - override experiment: t0
+  - _self_
+
+profile: temporal135
+out: runs/tr135/single/${experiment.id}/seed${training.seed}
+report_root: runs/tr135/series01
+assets:
+  path: data/assets/temporal135
+  tokenizer_source: data/assets/scratch135
+training:
+  global_batch_sequences: 64
+  target_input_tokens: 250000000
+  fixed_k: ${experiment.passes}
+  grad_passes: ${experiment.grad_passes}
+  peak_lr: 0.000008
+  tr_read_lr: 0.01
+  tr_gain_lr: 0.0003
+  tr_matrix_lr: 0.0003
+  tr_delta_lr: 0.001
+  warmup_fraction: 0.03
+  min_lr_ratio: 0.01
+  checkpoint_fractions: [0.25, 0.5, 0.75, 1.0]
+  quick_dev_windows: 128
+  diagnostic_interval: 100
+  profile_warmup_steps: 5
+data:
+  prepared_dir: data/prepared/s135-fw-1000000000-fc9850df
+  fineweb_revision: fc9850dff5e2d0f8f776efe41b24a1c49556cfc5
+  test_input_tokens: 1572864
+inference:
+  k: 8
+  eval_ks: [2, 4, 8]
+  intervention: none

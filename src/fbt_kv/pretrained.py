@@ -10,7 +10,7 @@ from omegaconf import OmegaConf
 from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from .model import HybridFBT
-from .config import is_scratch
+from .config import is_scratch, is_temporal, validate_experiment
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-360M"
 EXPECTED = {
@@ -102,7 +102,6 @@ def load_e0_checkpoint(path, assets, parent_manifest_hash=None):
     payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     meta = payload["meta"]
     source = OmegaConf.create(payload["config"])
-    from .config import validate_experiment
 
     validate_experiment(source)
     if (not is_scratch(source) or source.experiment.id != "E0" or source.model.tiny
@@ -127,7 +126,49 @@ def load_e0_checkpoint(path, assets, parent_manifest_hash=None):
     return backbone, {**origin, "sha256": digest(path)}
 
 
-def build_model(config, weights=None, *, scratch_identity=None, initial_backbone=None):
+def _temporal_model(config, weights, identity, gain):
+    from .scratch_assets import make_scratch_llama
+    from .temporal import TemporalModel
+    from .temporal_assets import fingerprint, load_base, verify_temporal
+
+    validate_experiment(config)
+    identity = identity or verify_temporal(config.assets)
+    variant = config.experiment.id
+    if weights is None:
+        llama = load_base(config.assets.path)
+    else:
+        llama = make_scratch_llama(identity["architecture"])
+        if variant != "T0" and gain is None:
+            raise ValueError("Temporal snapshot missing initial embedding RMS")
+    options = dict(attention_backend=config.model.attention_backend,
+                   checkpoint_layers=config.model.checkpoint_layers, loss_chunk_size=config.model.loss_chunk_size)
+    if variant == "T0":
+        model = HybridFBT(llama, global_layers_1based="all", **options)
+    else:
+        model = TemporalModel(llama, variant, config.training.grad_passes, gain=gain, **options)
+    if weights is not None:
+        if not torch.equal(weights["llama.model.embed_tokens.weight"], weights["llama.lm_head.weight"]):
+            raise ValueError("Temporal snapshot has inconsistent tied weights")
+        model.load_state_dict(weights, strict=True)
+    model.assert_tied()
+    model.parameter_report = temporal_counts(model, variant)
+    if weights is None:
+        model.initial_fingerprint = fingerprint(llama)
+    return model
+
+
+def temporal_counts(model, variant):
+    total = sum(p.numel() for p in model.parameters())
+    backbone = sum(p.numel() for p in model.llama.parameters())
+    extra = {"T0": 0, "T1": 756, "T2": 332532, "T4": 2484, "T6": 334260}
+    if (backbone, total - backbone) != (134515008, extra[variant]) or not all(p.requires_grad for p in model.parameters()):
+        raise ValueError(f"Incorrect temporal parameter count {variant}: {total}")
+    return {"unique": total, "trainable": total, "backbone": backbone, "temporal": total - backbone}
+
+
+def build_model(config, weights=None, *, scratch_identity=None, initial_backbone=None, initial_gain=None):
+    if is_temporal(config):
+        return _temporal_model(config, weights, scratch_identity, initial_gain)
     settings = config.model
     scratch = is_scratch(config)
     if scratch:

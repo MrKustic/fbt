@@ -1,0 +1,6 @@
+id: T2
+global_layers: all
+scratch_global_layers: all
+feedback: none
+passes: 4
+grad_passes: 2

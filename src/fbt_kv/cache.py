@@ -39,6 +39,10 @@ class DecodeState:
     position: int = 0
     carry: Tensor | None = None
 
+    def reset(self):
+        self.position = 0
+        self.carry = None
+
     def stats(self):
         lengths = [min(self.position, layer.capacity) for layer in self.layers]
         used = sum(2 * length * layer.key.size(0) * layer.key.size(2) *
@@ -52,6 +56,7 @@ class DecodeState:
         return {
             "logical_used_kv_bytes": used,
             "allocated_kv_storage_bytes": sum(storages.values()),
+            "carry_dtype": None if self.carry is None else str(self.carry.dtype),
             "carry_bytes": 0 if self.carry is None else self.carry.untyped_storage().nbytes(),
             "cache_length_by_layer": lengths,
         }

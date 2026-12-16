@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from omegaconf import OmegaConf
 
-from .config import is_scratch, validate_experiment
+from .config import is_temporal, uses_packed_corpus, validate_experiment
 from .data import Corpus, append_jsonl, write_json
 from .model import token_nll
 from .pretrained import asset_manifest, build_model, digest
@@ -23,48 +23,66 @@ def load_inference_model(config):
     if checkpoint:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
         architecture = OmegaConf.create(payload["config"])
-        scratch = is_scratch(architecture)
-        if scratch:
-            from .scratch_assets import verify_assets
+        packed = uses_packed_corpus(architecture)
+        if is_temporal(architecture) != is_temporal(config):
+            raise ValueError("Use the profile stored in the checkpoint")
+        if packed:
+            if is_temporal(architecture):
+                from .temporal_assets import verify_temporal as verify_assets
+                if architecture.experiment.id != config.experiment.id or payload["meta"]["experiment"] != config.experiment.id:
+                    raise ValueError("Temporal checkpoint variant mismatch")
+            else:
+                from .scratch_assets import verify_assets
 
-            if is_scratch(config):
+            if uses_packed_corpus(config):
                 architecture.assets.path = config.assets.path
             manifest = verify_assets(architecture.assets)
             saved_assets = payload["meta"]["identity"]["assets"]
             if manifest != saved_assets:
-                raise ValueError("Scratch checkpoint assets, architecture or tokenizer fingerprint differ")
+                raise ValueError("Checkpoint assets, architecture or tokenizer fingerprint differ")
             validate_experiment(architecture)
         else:
             architecture.model.local_model_path = config.model.local_model_path
         if config.inference.override_backend:
             architecture.model.attention_backend = config.model.attention_backend
             architecture.model.far_backend = config.model.far_backend
-        if not scratch and not architecture.model.tiny:
+        if not packed and not architecture.model.tiny:
             manifest = asset_manifest(architecture.model.local_model_path)
             if manifest["revision"] != payload["meta"]["revision"]:
                 raise ValueError("Evaluation requires the same pretrained snapshot used for training")
-        model = build_model(architecture, payload["weights"], scratch_identity=saved_assets if scratch else None)
+        model = build_model(architecture, payload["weights"], scratch_identity=saved_assets if packed else None,
+                            initial_gain=payload["meta"].get("initial_gain"))
         meta = {**payload["meta"], "checkpoint": Path(checkpoint).stem,
                 "checkpoint_path": str(checkpoint)}
-        tokenizer_path = architecture.assets.path if scratch else architecture.model.local_model_path
+        tokenizer_path = architecture.assets.path if packed else architecture.model.local_model_path
     else:
-        scratch = is_scratch(config)
-        if scratch:
+        packed = uses_packed_corpus(config)
+        if packed:
             from .scratch_assets import initialization, verify_assets
+            if is_temporal(config):
+                from .temporal_assets import verify_temporal as verify_assets
 
             manifest = verify_assets(config.assets)
-        model = build_model(config, scratch_identity=manifest if scratch else None)
+        model = build_model(config, scratch_identity=manifest if packed else None)
         meta = {"experiment": config.experiment.id, "checkpoint": "base", "step": 0,
                 "input_tokens_seen": 0, "seed": config.training.seed,
                 "parameter_count": sum(p.numel() for p in model.parameters())}
-        if scratch:
+        if packed:
             meta.update(profile=config.profile, revision=manifest["revision"], parameters=model.parameter_report,
-                        identity={"assets": manifest, "initialization": initialization(manifest, config.training.seed)})
+                        identity={"assets": manifest, "initialization": ("Base" if is_temporal(config) else initialization(manifest, config.training.seed))})
         else:
             meta["revision"] = "tiny-random" if config.model.tiny else asset_manifest(config.model.local_model_path)["revision"]
-        tokenizer_path = config.assets.path if scratch else config.model.local_model_path
+        tokenizer_path = config.assets.path if packed else config.model.local_model_path
     dtype = torch.bfloat16 if config.inference.dtype == "bf16" else torch.float32
     model.to(device=device, dtype=dtype).eval().assert_tied()
+    if is_temporal(config):
+        intervention = config.inference.intervention
+        if intervention == "delta_off" and meta["experiment"] not in {"T4", "T6"}:
+            raise ValueError("delta_off requires T4 or T6")
+        if intervention == "carry_off" and meta["experiment"] == "T0":
+            raise ValueError("T0 has no carry")
+        model.intervention = intervention
+        meta["intervention"] = intervention
     model.tokenizer_path = tokenizer_path
     return model, meta, device
 
@@ -192,12 +210,20 @@ def evaluate(config):
 def _evaluate(config, output, status):
     model, meta, device = load_inference_model(config)
     cfg = config.inference
-    if meta.get("profile") == "scratch135":
+    if meta.get("profile") in {"scratch135", "temporal135"}:
         from .packed import PackedCorpus, check_identity
 
         if cfg.suite == "natural":
             corpus = PackedCorpus(config.data.prepared_dir, cfg.split, cfg.length, verify=True)
             check_identity(corpus.manifest, meta["identity"]["assets"])
+            if is_temporal(config):
+                if (corpus.manifest["seed"] != config.data.seed or
+                        corpus.manifest["fineweb_revision"] != config.data.fineweb_revision or
+                        corpus.manifest["vocab_size"] != model.config.vocab_size or
+                        corpus.manifest["eos_token_id"] != model.config.eos_token_id):
+                    raise ValueError("Temporal evaluation corpus settings differ")
+                if "train_manifest_sha256" in meta and digest(corpus.manifest_path) != meta["train_manifest_sha256"]:
+                    raise ValueError("Temporal evaluation corpus differs from the training snapshot")
         else:
             from .diagnostics import open_diagnostic
 
@@ -206,7 +232,7 @@ def _evaluate(config, output, status):
         corpus = Corpus(config.data.prepared_dir, cfg.split, cfg.suite, cfg.length)
     if not model.config.max_position_embeddings >= cfg.length:
         raise ValueError("Evaluation length exceeds model context")
-    if meta["revision"] not in (corpus.tokenizer_revision, "tiny-random"):
+    if not getattr(corpus, "verified_bpe", False) and meta["revision"] not in (corpus.tokenizer_revision, "tiny-random"):
         raise ValueError("Evaluation tokenizer revision differs from model assets")
     modes = [("parallel", k) for k in cfg.eval_ks] if cfg.mode == "grid" else [(cfg.mode, cfg.k)]
     if cfg.mode == "grid" and model.mode == "none":

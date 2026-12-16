@@ -27,7 +27,12 @@ def prepare_diagnostics(config):
     root = Path(cfg.diagnostic_dir)
     if root.exists():
         raise FileExistsError(f"Diagnostics output already exists: {root}")
-    assets = verify_assets(config.assets)
+    from .config import is_temporal
+    if is_temporal(config):
+        from .temporal_assets import verify_temporal
+        assets = verify_temporal(config.assets)
+    else:
+        assets = verify_assets(config.assets)
     vocab = assets["architecture"]["vocab_size"]
     tokenizer = tokenizer_at(config.assets.path)
     length = config.inference.length
@@ -90,9 +95,18 @@ def open_diagnostic(config, assets):
         raise ValueError("Select a prepared data.diagnostic_dir with suite=synthetic or pg19 and split=dev or test")
     root = Path(path)
     manifest = json.loads((root / "eval_manifest.json").read_text())
-    check_identity(manifest, assets)
+    # The original synthetic sets record only the tokenizer.json hash.
+    legacy_bpe = (assets.get("format") == "fbt-temporal-v1" and cfg.suite == "synthetic"
+                  and manifest.get("tokenizer_sha256") == assets["sha256"]["tokenizer.json"])
+    if not legacy_bpe:
+        check_identity(manifest, assets)
     entry = manifest["sets"][f"{cfg.split}_{cfg.suite}_{cfg.length}"]
     for key in ("tokens", "metadata"):
         if digest(root / entry[key]) != entry["sha256"][key]:
             raise ValueError(f"Diagnostic checksum mismatch: {entry[key]}")
-    return Corpus(root, cfg.split, cfg.suite, cfg.length)
+    corpus = Corpus(root, cfg.split, cfg.suite, cfg.length)
+    if legacy_bpe:
+        if int(corpus.ids.max()) >= assets["architecture"]["vocab_size"]:
+            raise ValueError("Diagnostic IDs outside the temporal vocabulary")
+        corpus.verified_bpe = True
+    return corpus

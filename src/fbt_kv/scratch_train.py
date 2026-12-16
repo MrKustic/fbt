@@ -9,6 +9,7 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from .budget import budget_for, schedule_for
+from .config import is_temporal
 from .data import write_json
 from .packed import verify_packed
 
@@ -41,8 +42,10 @@ def differences(saved, current, prefix=""):
 
 
 def preflight(config):
-    from .scratch_assets import verify_assets
-
+    if is_temporal(config):
+        from .temporal_assets import verify_temporal as verify_assets
+    else:
+        from .scratch_assets import verify_assets
     assets = verify_assets(config.assets)
     manifest = verify_packed(config, assets)
     if config.training.init_checkpoint:
@@ -62,14 +65,16 @@ def preflight(config):
 
 
 @torch.inference_mode()
-def validate_dev(config, model, corpus, rank, world, device):
+def validate_dev(config, model, corpus, rank, world, device, *, final=False):
     from .evaluate import score_batch
     from .train import _restore_rng, _rng
 
     cfg = config.training
     total_windows = min(len(corpus), (config.data.dev_input_tokens + corpus.length - 1) // corpus.length)
+    if is_temporal(config):
+        total_windows = len(corpus) if final else min(cfg.quick_dev_windows, len(corpus))
     methods = [("parallel", 1 if model.mode == "none" else 4, total_windows)]
-    if model.mode != "none":
+    if model.mode != "none" and not is_temporal(config):
         methods.append(("exact", 1, min(total_windows, cfg.dev_exact_windows)))
     rng = _rng(device)
     was_training = model.training
@@ -77,18 +82,27 @@ def validate_dev(config, model, corpus, rank, world, device):
     results = {}
     try:
         for method, k, count in methods:
-            totals = torch.zeros(2, dtype=torch.float64, device=device)
+            totals = torch.zeros(4, dtype=torch.float64, device=device)
             indices = range(rank, count, world)
             for offset in range(0, len(indices), cfg.micro_batch_sequences):
-                inputs, labels, mask, _ = corpus.batch(indices[offset:offset + cfg.micro_batch_sequences], device)
+                batch_indices = indices[offset:offset + cfg.micro_batch_sequences]
+                inputs, labels, mask, _ = corpus.batch(batch_indices, device)
                 with torch.autocast(device.type, torch.bfloat16, enabled=cfg.dtype == "bf16", cache_enabled=False):
                     nll, _ = score_batch(model, inputs, labels, 0, corpus.length, method, k, 0)
-                totals += torch.stack(((nll * mask).sum(dtype=torch.float64), mask.sum()))
+                scores = (nll * mask).sum(1, dtype=torch.float64)
+                targets_per_row = mask.sum(1)
+                totals[:2] += torch.stack((scores.sum(), targets_per_row.sum()))
+                if is_temporal(config):
+                    quick = sum(i < cfg.quick_dev_windows for i in batch_indices)
+                    totals[2:] += torch.stack((scores[:quick].sum(), targets_per_row[:quick].sum()))
             if world > 1:
                 dist.all_reduce(totals)
-            nll_sum, targets = totals.tolist()
+            nll_sum, targets, quick_sum, quick_targets = totals.tolist()
+            if not torch.isfinite(totals).all() or targets <= 0:
+                raise ValueError("Nonfinite dev NLL or empty validation set")
             results[f"parallel_K{k}" if method == "parallel" else "exact"] = {
                 "nll": nll_sum / targets, "nll_sum": nll_sum, "target_tokens": int(targets), "windows": count,
+                **({"quick_nll": quick_sum / quick_targets, "window_ids": [0, count]} if quick_targets else {}),
             }
     finally:
         model.train(was_training)

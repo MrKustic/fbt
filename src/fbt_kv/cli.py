@@ -5,23 +5,35 @@ from pathlib import Path
 import hydra
 from omegaconf import OmegaConf
 
-from .config import is_scratch, validate
+from .config import is_scratch, is_temporal, uses_packed_corpus, validate
 
 
 @hydra.main(version_base="1.3", config_path="conf", config_name="config")
 def main(config):
     validate(config)
     action = config.action
-    if is_scratch(config) and action == "prepare_model":
+    if is_temporal(config) and action == "prepare_model":
+        from .temporal_assets import prepare_temporal
+        prepare_temporal(config.assets, config.prepare.source)
+    elif is_temporal(config) and action == "prepare_data":
+        raise ValueError("temporal135 reads the existing packed corpus. Use action=verify_data")
+    elif is_temporal(config) and action == "report":
+        from .temporal_report import report
+        report(Path(config.report_root), Path(config.out))
+    elif is_temporal(config) and action == "profile":
+        from .train import train
+        config.training.measure_steps = config.training.measure_steps or 20
+        train(config)
+    elif is_scratch(config) and action == "prepare_model":
         from .scratch_assets import prepare_assets
         prepare_assets(config.assets, config.prepare.source)
     elif is_scratch(config) and action == "prepare_data":
         from .packed import prepare_packed
         print(prepare_packed(config))
-    elif is_scratch(config) and action in {"verify_data", "check"}:
+    elif uses_packed_corpus(config) and action in {"verify_data", "check"}:
         from .scratch_train import preflight
         preflight(config)
-    elif is_scratch(config) and action == "prepare_diagnostics":
+    elif uses_packed_corpus(config) and action == "prepare_diagnostics":
         from .diagnostics import prepare_diagnostics
         print(prepare_diagnostics(config))
     elif is_scratch(config) and action == "report":

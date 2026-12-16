@@ -65,7 +65,7 @@ class HybridFBT(nn.Module):
         if self.llama.model.embed_tokens.weight is not self.llama.lm_head.weight:
             raise ValueError("Llama embedding and LM head must share one Parameter")
 
-    def _block(self, layer, hidden, rope, *, is_global, collect_raw, layer_cache=None,
+    def _attention_output(self, layer, hidden, rope, *, is_global, collect_raw, layer_cache=None,
                position=0, prefill_cache=None):
         attn = layer.self_attn
         x = layer.input_layernorm(hidden)
@@ -87,6 +87,10 @@ class HybridFBT(nn.Module):
         source = None
         if collect_raw:
             source = output if self.mode == "full" else attn.o_proj(far.flatten(2))
+        return output, source
+
+    def _block(self, layer, hidden, rope, **kwargs):
+        output, source = self._attention_output(layer, hidden, rope, **kwargs)
         residual = hidden + output
         return residual + layer.mlp(layer.post_attention_layernorm(residual)), source
 
