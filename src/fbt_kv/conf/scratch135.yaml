@@ -1,0 +1,48 @@
+defaults:
+  - config
+  - _self_
+
+profile: scratch135
+out: runs/s135/${experiment.id}
+report_root: runs/s135/${experiment.id}
+
+assets:
+  path: data/assets/scratch135
+  hf_id: HuggingFaceTB/SmolLM2-135M
+  revision: 4e53f736cbb20a9a0f56b4c4bf378d9f306ff915
+
+model:
+  global_layers_1based: ${experiment.scratch_global_layers}
+
+training:
+  world_size: 4
+  require_slurm: true
+  global_batch_sequences: 128
+  micro_batch_sequences: 4
+  target_input_tokens: 3000000000
+  target_max_input_tokens: null
+  max_wall_seconds: 72000
+  peak_lr: 0.001
+  feedback_lr_multiplier: 1.0
+  lr_backbone: null
+  lr_feedback: null
+  decay_fraction: 0.2
+  min_lr_ratio: 0.1
+  resume_interval: 250
+  dev_interval: 500
+  dev_exact_windows: 2
+  stop_after_steps: null
+  measure_steps: null
+  profile_warmup_steps: 10
+
+data:
+  prepared_dir: data/prepared/scratch135
+  dev_input_tokens: 1572864
+  test_input_tokens: 0
+  shard_ids: 16777216
+  tokenizer_batch_documents: 64
+  diagnostic_dir: null
+  natural_per_length: 32
+
+inference:
+  limit: 768

@@ -76,12 +76,22 @@ def _records(path):
             if file.suffix == ".parquet":
                 parquet = pq.ParquetFile(file)
                 columns = [k for k in ("id", "url", "text") if k in parquet.schema.names]
-                batches = parquet.iter_batches(columns=columns, batch_size=256)
+                for batch in parquet.iter_batches(columns=columns, batch_size=256):
+                    for row in batch.to_pylist():
+                        yield row.get("id") or row.get("url"), row["text"]
             else:
-                batches = pa.ipc.open_stream(file)
-            for batch in batches:
-                for row in batch.to_pylist():
-                    yield row.get("id") or row.get("url"), row["text"]
+                with pa.memory_map(str(file), "r") as stream:
+                    try:
+                        reader = pa.ipc.open_stream(stream)
+                        batches = iter(reader)
+                    except pa.ArrowInvalid:
+                        stream.seek(0)
+                        reader = pa.ipc.open_file(stream)
+                        batches = (reader.get_batch(i) for i in range(reader.num_record_batches))
+                    for batch in batches:
+                        for row in batch.select([name for name in ("id", "url", "text")
+                                                 if name in batch.schema.names]).to_pylist():
+                            yield row.get("id") or row.get("url"), row["text"]
 
 
 def _natural_documents(cfg, source):

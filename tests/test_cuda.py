@@ -21,10 +21,11 @@ def cuda():
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("length,window", [(11, 4), (263, 256)])
-def test_flash_attention_matches_reference(cuda, length, window):
+@pytest.mark.parametrize("heads,kv_heads", [(15, 5), (9, 3)])
+def test_flash_attention_matches_reference(cuda, length, window, heads, kv_heads):
     generator = torch.Generator(device=cuda).manual_seed(7)
-    q = torch.randn(2, length, 15, 64, generator=generator, device=cuda, dtype=torch.bfloat16)
-    k, v = [torch.randn(2, length, 5, 64, generator=generator, device=cuda, dtype=q.dtype) for _ in range(2)]
+    q = torch.randn(2, length, heads, 64, generator=generator, device=cuda, dtype=torch.bfloat16)
+    k, v = [torch.randn(2, length, kv_heads, 64, generator=generator, device=cuda, dtype=q.dtype) for _ in range(2)]
     reference = Attention("dense", "far_direct")
     dense, _ = reference(q, k, v, causal=True)
     local, _ = reference(q, k, v, causal=True, window=window)
@@ -120,3 +121,42 @@ def test_real_model_short_training_and_cached_replay(cuda, experiment):
             logits, state = model.prefill_parallel(x[:, :20], 2, 24)
             assert torch.isfinite(logits).all() and state.carry is not None
     print(f"{experiment} real SmolLM2 one-step loss={loss.item():.5f}")
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("experiment", ["e0", "e3", "e4"])
+def test_scratch135_bf16_real_update(cuda, experiment):
+    if os.getenv("FBT_REAL_S135_GPU") != "1":
+        pytest.skip("Set FBT_REAL_S135_GPU=1 for one BF16 update at T=2048")
+    path = os.getenv("FBT_S135_ASSETS")
+    if not path:
+        pytest.fail("Set FBT_S135_ASSETS to prepared scratch assets")
+    from fbt_kv.pretrained import build_model
+    from fbt_kv.train import optimizer_for
+    from test_scratch135 import scratch_config
+
+    cfg = scratch_config(experiment, f"assets.path={path}")
+    model = build_model(cfg).to(cuda).train()
+    optimizer = optimizer_for(model, cfg.training, cuda)
+    ids = torch.randint(model.config.vocab_size, (1, 2049), device=cuda)
+    inputs, labels = ids[:, :-1], ids[:, 1:]
+    sample = model.llama.model.layers[0].self_attn.q_proj.weight
+    before = sample.detach().clone()
+    before_feedback = {name: p.detach().clone() for name, p in model.feedback.named_parameters()}
+    torch.cuda.reset_peak_memory_stats(cuda)
+    with torch.autocast(cuda.type, dtype=torch.bfloat16):
+        loss, _ = model(inputs, labels, torch.ones_like(labels, dtype=torch.bool),
+                        K=1 if experiment == "e0" else 2)
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
+    optimizer.step()
+    assert not torch.equal(before, sample)
+    for name, p in model.feedback.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        assert not torch.equal(before_feedback[name], p), name
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+    assert all(state["exp_avg"].dtype == torch.float32 for state in optimizer.state.values())
+    torch.cuda.synchronize(cuda)
+    print(f"{experiment} BF16 T=2048 loss={loss.item():.5f}, grad={grad.item():.5f}, "
+          f"peak allocated={torch.cuda.max_memory_allocated(cuda)}, reserved={torch.cuda.max_memory_reserved(cuda)}")

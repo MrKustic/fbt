@@ -5,14 +5,29 @@ from pathlib import Path
 import hydra
 from omegaconf import OmegaConf
 
-from .config import validate
+from .config import is_scratch, validate
 
 
 @hydra.main(version_base="1.3", config_path="conf", config_name="config")
 def main(config):
     validate(config)
     action = config.action
-    if action == "prepare_model":
+    if is_scratch(config) and action == "prepare_model":
+        from .scratch_assets import prepare_assets
+        prepare_assets(config.assets, config.prepare.source)
+    elif is_scratch(config) and action == "prepare_data":
+        from .packed import prepare_packed
+        print(prepare_packed(config))
+    elif is_scratch(config) and action in {"verify_data", "check"}:
+        from .scratch_train import preflight
+        preflight(config)
+    elif is_scratch(config) and action == "prepare_diagnostics":
+        from .diagnostics import prepare_diagnostics
+        print(prepare_diagnostics(config))
+    elif is_scratch(config) and action == "report":
+        from .scratch_train import report_run
+        report_run(config.report_root, config.out)
+    elif action == "prepare_model":
         from .pretrained import prepare_model
         prepare_model(Path(config.model.local_model_path), config.model.revision, config.prepare.source)
     elif action == "prepare_data":
@@ -37,7 +52,7 @@ def main(config):
         import torch
         from .evaluate import greedy_ids, load_inference_model
         model, _, device = load_inference_model(config)
-        tokenizer = AutoTokenizer.from_pretrained(config.model.local_model_path, local_files_only=True)
+        tokenizer = AutoTokenizer.from_pretrained(model.tokenizer_path, local_files_only=True, trust_remote_code=False)
         prompt = tokenizer.encode(config.inference.prompt, add_special_tokens=False, return_tensors="pt").to(device)
         with torch.inference_mode():
             result = greedy_ids(model, prompt, config.inference.generation_tokens,

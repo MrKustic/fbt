@@ -5,6 +5,10 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 
+def is_scratch(config):
+    return config.get("profile") == "scratch135"
+
+
 def save_config(config, path):
     Path(path).write_text(OmegaConf.to_yaml(config, resolve=True))
 
@@ -32,13 +36,14 @@ def validate_experiment(config):
     exp = config.experiment.id
     expected = {"E0": "none", "E1": "none", "E2": "full", "E3": "far", "E4": "last_hidden"}
     configured = config.model.global_layers_1based
-    layers = list(range(1, 33)) if configured == "all" else list(configured)
-    global_layers = list(range(1, 33)) if exp == "E0" else [8, 16, 24, 32]
+    depth = 30 if is_scratch(config) else 32
+    layers = list(range(1, depth + 1)) if configured == "all" else list(configured)
+    global_layers = list(range(1, depth + 1)) if exp == "E0" else [8, 16, 24, depth]
     if layers != global_layers or config.model.feedback_mode != expected[exp]:
         raise ValueError(f"{exp}: global layers or feedback source differ from the experiment definition")
     if exp != "E0" and config.model.local_window != 256:
         raise ValueError(f"{exp}: this pilot uses the local window W=256")
-    if exp in {"E2", "E3", "E4"} and config.model.feedback_rank != 128:
+    if not is_scratch(config) and exp in {"E2", "E3", "E4"} and config.model.feedback_rank != 128:
         raise ValueError(f"{exp}: this pilot uses feedback rank 128")
 
 
@@ -48,7 +53,7 @@ def validate(config):
         raise ValueError("Select one of the experiment=e0..e4 Hydra groups")
     if t.device not in {"cpu", "cuda"}:
         raise ValueError("Select device cpu or cuda")
-    if config.action == "train":
+    if config.action == "train" or is_scratch(config):
         validate_experiment(config)
     if t.grad_passes != 1 or not 0 <= t.k3_per_block <= 10:
         raise ValueError("The pilot uses one differentiable pass with a 10-step K schedule")
@@ -58,8 +63,31 @@ def validate(config):
         raise ValueError("Fixed K must be positive")
     if config.model.feedback_mode != "none" and t.fixed_k == 1 and config.action in {"train", "smoke"}:
         raise ValueError("Feedback training requires K>=2 so P, U and gates receive a gradient")
-    if not 0 < t.warmup_fraction <= 1 or t.target_max_input_tokens < 1 or t.profile_warmup_steps < 0:
+    if not 0 <= t.warmup_fraction <= 1 or t.profile_warmup_steps < 0:
         raise ValueError("Invalid warmup, token cap or profile warmup count")
+    if is_scratch(config):
+        from .budget import budget_for
+
+        if (config.model.tiny or config.data.tiny or t.pilot_plan is not None or t.profile
+                or t.extend_to_time_cap or t.target_max_input_tokens is not None
+                or t.lr_backbone is not None or t.lr_feedback is not None):
+            raise ValueError("scratch135 requires its own budget and LR settings without tiny, pilot or wall-time extension")
+        budget_for(t)
+        if not (0 <= t.decay_fraction <= 1 and 0 < t.min_lr_ratio <= 1
+                and t.peak_lr > 0 and t.feedback_lr_multiplier > 0
+                and t.resume_interval >= 1 and t.dev_interval >= 1 and t.dev_exact_windows >= 1
+                and t.seq_len <= 8192):
+            raise ValueError("Invalid scratch135 scheduler, checkpoint, validation or context settings")
+        if t.stop_after_steps is not None and (type(t.stop_after_steps) is not int or t.stop_after_steps < 1):
+            raise ValueError("Scratch stop_after_steps must be a positive optimizer step")
+        if t.measure_steps is not None and (t.measure_steps < 1 or t.resume or t.stop_after_steps is not None):
+            raise ValueError("Profiling needs positive measured steps and a fresh output directory")
+        if config.action in {"train", "check"} and t.seq_len > 512 and (
+            t.device != "cuda" or t.dtype != "bf16" or config.model.attention_backend != "flash_attn2"
+        ):
+            raise ValueError("Scratch training at long context requires CUDA BF16 with FlashAttention 2")
+    elif t.target_max_input_tokens < 1 or not t.warmup_fraction:
+        raise ValueError("Invalid pilot token cap")
     if not 0 <= t.save_margin_seconds < t.max_wall_seconds:
         raise ValueError("Wall cap must exceed the checkpoint save margin")
     if t.dtype not in {"fp32", "bf16"} or config.inference.dtype not in {"fp32", "bf16"}:

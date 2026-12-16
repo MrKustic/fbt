@@ -3,6 +3,7 @@ defaults:
   - override experiment: e3
   - _self_
 
+profile: smoke
 action: smoke
 out: runs/smoke
 model:

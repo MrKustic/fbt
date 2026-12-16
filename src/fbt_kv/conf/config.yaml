@@ -3,6 +3,7 @@ defaults:
   - _self_
   - override hydra/job_logging: stdout
 
+profile: pilot360
 action: train
 out: runs/fbt
 report_root: runs/pilot

@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from .model import HybridFBT
+from .config import is_scratch
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-360M"
 EXPECTED = {
@@ -90,17 +91,34 @@ def make_llama(cfg):
     return model
 
 
-def build_model(config, weights=None):
-    settings = OmegaConf.to_container(config.model, resolve=True)
-    for key in ("tiny", "tiny_llama", "local_model_path", "revision"):
-        del settings[key]
+def build_model(config, weights=None, *, scratch_identity=None):
+    settings = config.model
+    scratch = is_scratch(config)
+    if scratch:
+        from .scratch_assets import make_scratch_llama, parameter_report, verify_assets
+
+        identity = scratch_identity if scratch_identity is not None else verify_assets(config.assets)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(config.training.seed)
-        llama = make_llama(config.model)
-    model = HybridFBT(llama, seed=config.training.seed, **settings)
+        llama = make_scratch_llama(identity["architecture"]) if scratch else make_llama(settings)
+    model = HybridFBT(
+        llama, seed=config.training.seed, global_layers_1based=settings.global_layers_1based,
+        local_window=settings.local_window, feedback_mode=settings.feedback_mode,
+        feedback_rank=settings.feedback_rank, gate_init=settings.gate_init,
+        projection_init_std=settings.projection_init_std, attention_backend=settings.attention_backend,
+        far_backend=settings.far_backend, checkpoint_layers=settings.checkpoint_layers,
+        loss_chunk_size=settings.loss_chunk_size,
+    )
     if weights is not None:
+        if scratch:
+            tied = [weights.get(name) for name in ("llama.model.embed_tokens.weight", "llama.lm_head.weight")]
+            if all(tensor is not None for tensor in tied) and tied[0].data_ptr() != tied[1].data_ptr():
+                if not torch.equal(*tied):
+                    raise ValueError("Scratch checkpoint stores different weights for tied embedding/LM head")
         model.load_state_dict(weights, strict=True)
         model.assert_tied()
-    if not config.model.tiny and sum(p.numel() for p in model.parameters()) != PARAMETERS[config.experiment.id]:
+    if scratch:
+        model.parameter_report = parameter_report(model, config.experiment.id, settings.feedback_rank)
+    elif not settings.tiny and sum(p.numel() for p in model.parameters()) != PARAMETERS[config.experiment.id]:
         raise ValueError("Experiment does not match the specified parameter count")
     return model

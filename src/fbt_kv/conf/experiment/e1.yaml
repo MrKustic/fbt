@@ -2,3 +2,4 @@ id: E1
 global_layers: [8,16,24,32]
 feedback: none
 wall_seconds: 43200
+scratch_global_layers: [8,16,24,30]

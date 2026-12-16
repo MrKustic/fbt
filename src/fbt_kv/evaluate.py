@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from omegaconf import OmegaConf
 
+from .config import is_scratch, validate_experiment
 from .data import Corpus, append_jsonl, write_json
 from .model import token_nll
 from .pretrained import asset_manifest, build_model, digest
@@ -22,25 +23,50 @@ def load_inference_model(config):
     if checkpoint:
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
         architecture = OmegaConf.create(payload["config"])
-        architecture.model.local_model_path = config.model.local_model_path
+        scratch = is_scratch(architecture)
+        if scratch:
+            from .scratch_assets import verify_assets
+
+            if is_scratch(config):
+                architecture.assets.path = config.assets.path
+            manifest = verify_assets(architecture.assets)
+            saved_assets = payload["meta"]["identity"]["assets"]
+            if manifest != saved_assets:
+                raise ValueError("Scratch checkpoint assets, architecture or tokenizer fingerprint differ")
+            validate_experiment(architecture)
+        else:
+            architecture.model.local_model_path = config.model.local_model_path
         if config.inference.override_backend:
             architecture.model.attention_backend = config.model.attention_backend
             architecture.model.far_backend = config.model.far_backend
-        if not architecture.model.tiny:
+        if not scratch and not architecture.model.tiny:
             manifest = asset_manifest(architecture.model.local_model_path)
             if manifest["revision"] != payload["meta"]["revision"]:
                 raise ValueError("Evaluation requires the same pretrained snapshot used for training")
-        model = build_model(architecture, payload["weights"])
+        model = build_model(architecture, payload["weights"], scratch_identity=saved_assets if scratch else None)
         meta = {**payload["meta"], "checkpoint": Path(checkpoint).stem,
                 "checkpoint_path": str(checkpoint)}
+        tokenizer_path = architecture.assets.path if scratch else architecture.model.local_model_path
     else:
-        model = build_model(config)
+        scratch = is_scratch(config)
+        if scratch:
+            from .scratch_assets import initialization, verify_assets
+
+            manifest = verify_assets(config.assets)
+        model = build_model(config, scratch_identity=manifest if scratch else None)
         meta = {"experiment": config.experiment.id, "checkpoint": "base", "step": 0,
                 "input_tokens_seen": 0, "seed": config.training.seed,
-                "revision": "tiny-random" if config.model.tiny else asset_manifest(config.model.local_model_path)["revision"],
                 "parameter_count": sum(p.numel() for p in model.parameters())}
+        if scratch:
+            meta.update(profile=config.profile, revision=manifest["revision"], parameters=model.parameter_report,
+                        identity={"assets": manifest, "initialization": initialization(manifest, config.training.seed)})
+        else:
+            meta["revision"] = "tiny-random" if config.model.tiny else asset_manifest(config.model.local_model_path)["revision"]
+        tokenizer_path = config.assets.path if scratch else config.model.local_model_path
     dtype = torch.bfloat16 if config.inference.dtype == "bf16" else torch.float32
-    return model.to(device=device, dtype=dtype).eval(), meta, device
+    model.to(device=device, dtype=dtype).eval().assert_tied()
+    model.tokenizer_path = tokenizer_path
+    return model, meta, device
 
 
 @torch.inference_mode()
@@ -62,7 +88,9 @@ def score_batch(model, inputs, labels, score_start, score_end, mode, k, prompt_l
             start = prompt_length - 1
         elif mode == "exact":
             start = 0
-            state = model.init_decode_state(inputs.size(0), inputs.size(1))
+            kind = inputs.device.type
+            cache_dtype = torch.get_autocast_dtype(kind) if torch.is_autocast_enabled(kind) else None
+            state = model.init_decode_state(inputs.size(0), inputs.size(1), dtype=cache_dtype)
         else:
             raise ValueError("Evaluation mode must be exact, parallel, approx or grid")
         for t in range(start, score_end):
@@ -164,7 +192,18 @@ def evaluate(config):
 def _evaluate(config, output, status):
     model, meta, device = load_inference_model(config)
     cfg = config.inference
-    corpus = Corpus(config.data.prepared_dir, cfg.split, cfg.suite, cfg.length)
+    if meta.get("profile") == "scratch135":
+        from .packed import PackedCorpus, check_identity
+
+        if cfg.suite == "natural":
+            corpus = PackedCorpus(config.data.prepared_dir, cfg.split, cfg.length, verify=True)
+            check_identity(corpus.manifest, meta["identity"]["assets"])
+        else:
+            from .diagnostics import open_diagnostic
+
+            corpus = open_diagnostic(config, meta["identity"]["assets"])
+    else:
+        corpus = Corpus(config.data.prepared_dir, cfg.split, cfg.suite, cfg.length)
     if not model.config.max_position_embeddings >= cfg.length:
         raise ValueError("Evaluation length exceeds model context")
     if meta["revision"] not in (corpus.tokenizer_revision, "tiny-random"):

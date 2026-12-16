@@ -2,3 +2,4 @@ id: E0
 global_layers: all
 feedback: none
 wall_seconds: 43200
+scratch_global_layers: all
