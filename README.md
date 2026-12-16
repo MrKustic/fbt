@@ -1,6 +1,6 @@
 # FBT / Hybrid KV-cache
 
-E0–E4 сравнивают латентную обратную связь при сокращении KV-cache на SmolLM2-360M. Все варианты используют одни pretrained Llama-блоки, RoPE, токенизатор и связанный embedding / LM head.
+В профиле пилота E0–E4 сравнивают латентную обратную связь при сокращении KV-cache на SmolLM2-360M. Все варианты используют одни pretrained Llama-блоки, RoPE, токенизатор и связанный embedding / LM head.
 
 | Hydra | Глобальные / локальные слои | Обратная связь | Trainable параметры |
 |---|---:|---|---:|
@@ -181,3 +181,157 @@ sbatch --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --mem=96G --time=02:
 - CUDA-бенчмарк базовых весов с B=1 и BF16 измерил физические 80/320 MiB KV в E0 и 18.75/48.75 MiB в E3 при 2K/8K. Carry E3 занял ещё 1024 байта. Это измерение cache, дообучение в бенчмарке не выполнялось.
 
 Полный корпус на сервере подготовлен и проверен. Манифесты и отчёт находятся в `data/prepared/`. Максимум корпуса при батче 16 и лимите 100 млн входных токенов — 3 051 шаг. Калибровка N* на четырёх GPU и сравнение качества обученных моделей выполняются в выделенном пилотном слоте.
+
+## SmolLM2-135M с нуля
+
+Профиль `scratch135` запускает один выбранный E0–E4. Все варианты получают одинаковый FP32 backbone при одном seed. Инициализатор Llama использует нормальное распределение со стандартным отклонением `1/24`, единичные коэффициенты RMSNorm и общий параметр embedding/LM head. Это стартовая схема для эксперимента. Конфигурация и BPE закреплены на коммите `4e53f736cbb20a9a0f56b4c4bf378d9f306ff915`. [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/4e53f736cbb20a9a0f56b4c4bf378d9f306ff915)
+
+| Вариант | Глобальные слои | Feedback | Уникальные обучаемые параметры при rank=128 |
+|---|---|---|---:|
+| E0 | Все 30 | Нет | 134 515 008 |
+| E1 | 8, 16, 24, 30 | Нет | 134 515 008 |
+| E2 | 8, 16, 24, 30 | FULL | 136 726 874 |
+| E3 | 8, 16, 24, 30 | FAR | 136 726 874 |
+| E4 | 8, 16, 24, 30 | Last hidden | 134 662 465 |
+
+У backbone 28 311 552 параметра в tied embedding и 106 203 456 в остальных слоях. Сравнение E0 и E1 измеряет локализацию. E2–E4 сравниваются с E1 при равных входных токенах. E2 и E3 различаются источником обратной связи. E4 служит компактным контролем на той же гибридной архитектуре. Записывайте время и память отдельно от NLL. [SmolLM2, раздел 6](https://arxiv.org/html/2502.02737v1#S6) · [Latent Feedback, разделы 3–5](https://arxiv.org/html/2611.20404v1)
+
+### Подготовка и проверка на CPU
+
+С чистого checkout установите окружение из раздела «Установка на сервере». На указанном сервере используйте его общий Python и зависимости проекта, указанные ниже. Без GPU для короткого локального теста можно установить CPU Torch 2.7.1 из `https://download.pytorch.org/whl/cpu` и те же остальные зависимости, включая Hydra 1.3.2 и Transformers 4.51.3.
+
+```bash
+cd ~/fbt
+export FBT_PYTHON=/data/shared/specdec_team/.venv/bin/python
+export PYTHONPATH="$PWD/.deps:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+FBT=("${FBT_PYTHON:-python}" -m fbt_kv.cli --config-name scratch135)
+
+# Требует сеть только для шести файлов конфигурации и токенизатора.
+env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE "${FBT[@]}" action=prepare_model
+# Для уже скачанного каталога этой ревизии добавьте prepare.source=/absolute/path/to/snapshot.
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+# Два локальных шарда, использованные для старого пилота на этом сервере.
+export FINEWEB="$PWD/data/raw/fineweb-edu/sample/10BT"
+export DATA_REV=fc9850dff5e2d0f8f776efe41b24a1c49556cfc5
+# 1 572 864 test targets для отдельной оценки. Для train достаточно train + dev.
+"${FBT[@]}" action=prepare_data data.fineweb="$FINEWEB" data.fineweb_revision="$DATA_REV" data.test_input_tokens=1572864
+"${FBT[@]}" action=verify_data data.test_input_tokens=1572864
+bash scripts/pretrain_135m.sh --check --experiment e0 --gpus 4 --out runs/s135/e0
+bash scripts/pretrain_135m.sh --dry-run --experiment e0 --gpus 4 --out runs/s135/e0
+```
+
+Проверьте точную ревизию имеющихся файлов по их исходному манифесту. Если локальной выборки мало или требуется независимый каталог, следующая команда запрашивает **только перечисленные Parquet-шарды** выбранной ревизии. По сообщению `prepare_data` о доступных и требуемых токенах можно добавить следующие шарды и повторить подготовку. Они занимают несколько гигабайт каждый. Подготовленный поток на 3B требует примерно 6 GB под ID плюс хвост и held-out. Для других бюджетов подставьте соответствующий `training.target_input_tokens`. [FineWeb-Edu sample/10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9/sample/10BT)
+
+```bash
+export FINEWEB="$PWD/data/raw/fineweb-edu-s135"
+export DATA_REV=87f09149ef4734204d70ed1d046ddc9ca3f2b8f9
+env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE "$FBT_PYTHON" - "$DATA_REV" "$FINEWEB" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+revision, destination = sys.argv[1:]
+snapshot_download("HuggingFaceFW/fineweb-edu", repo_type="dataset", revision=revision,
+                  local_dir=destination, allow_patterns=[f"sample/10BT/{i:03d}_00000.parquet" for i in range(5)])
+PY
+```
+
+`prepare_data` принимает локальные Parquet, Arrow IPC stream/file и JSONL с полем `text`. Подготовка фиксирует порядок шардов, seed и SHA-256 выходных файлов в `packed_manifest.json`. Точный dedup использует SHA-256 UTF-8 после `strip()` и дисковый индекс SQLite. Этот же хеш направляет документ в dev (бакеты 0–4), test (5–9) или train (10–99). BPE вызывается без автоматически добавленных BOS/EOS. Один EOS завершает каждый документ. Внутри окна внимание может проходить через EOS. Состояние feedback и KV создаётся заново для каждого независимого окна. Окно читает `T+1` ID со stride `T`, поэтому последний target одного окна становится первым input следующего. Хвост меньше `T` указан в манифесте. Все `T` позиций входят в loss, поэтому среднее по окнам равно `sum(CE) / n_targets` по optimizer batch. Каждый rank читает часть общего порядка mmap через глобальный индекс. Большой проверенный набор годится для меньшего бюджета. Чтобы добавить test или изменить длину окна уже опубликованного корпуса, подготовьте новый `data.prepared_dir`.
+
+PG-19 и retrieval доступны как дополнительные dev/test наборы. Для PG-19 укажите каталог с официальными `validation/` и `test/` и его ревизию. При `data.pg19=null` команда подготавливает только synthetic. `data.synthetic_per_bin=0` отключает synthetic.
+
+```bash
+"${FBT[@]}" action=prepare_diagnostics data.diagnostic_dir=data/diagnostics/scratch135
+# Для добавления PG-19 при подготовке задайте также data.pg19 и data.pg19_revision.
+```
+
+### Бюджет, профиль и запуск
+
+При `T=2048`, global batch 128 и microbatch 4 на каждом из четырёх GPU накопление равно 8. `B=262144` входных токена на optimizer step при любом числе rank. Если снизить microbatch для памяти, накопление вырастет автоматически. `training.target_input_tokens` задаёт один горизонт на модель, округлённый вниз до целого batch.
+
+| Запрошено | Шаги | Эффективные входные токены | Окна |
+|---:|---:|---:|---:|
+| 100 000 000 | 381 | 99 876 864 | 48 768 |
+| 3 000 000 000 | 11 444 | 2 999 975 936 | 1 464 832 |
+| 8 000 000 000 | 30 517 | 7 999 848 448 | 3 906 176 |
+| 10 620 345 600 | 40 513 | 10 620 239 872 | 5 185 664 |
+
+AdamW использует FP32 веса и состояния, BF16 autocast и FA2 на A100, clipping 1.0, betas `(0.9, 0.95)`, eps `1e-8`, weight decay `0.1` на матрицах. Длинный контекст требует доступной FA2. При стандартном warmup первые `ceil(0.02 × steps)` обновлений используют множители `1/warmup … 1`. После плато последние `ceil(0.20 × steps)` обновлений проходят по cosine до `0.1×peak` на последнем шаге. Если горизонт короткий, decay занимает только оставшиеся после warmup шаги. Горизонт из одного шага при настройках по умолчанию использует peak. Настройки `training.peak_lr`, `training.feedback_lr_multiplier`, `training.warmup_fraction`, `training.decay_fraction` и `training.min_lr_ratio` доступны через Hydra. `1e-3` — начальный кандидат. Для короткой проверки `5e-4` и `1e-3` используйте отдельные каталоги с одинаковым горизонтом, `training.stop_after_steps=60 training.dev_interval=20`, затем сравните train/dev NLL, clipping и gates. Основную проверку проводите на dev.
+
+В одном уже выделенном Slurm-узле можно измерить или запустить один вариант. `--profile` по умолчанию делает 10 шагов прогрева и 50 измеряемых шагов на заданном world size. Снижение `training.measure_steps` и `training.profile_warmup_steps` допустимо для smoke, но оставляйте достаточно измерений для K=3 при сравнении feedback.
+
+```bash
+salloc --nodes=1 --ntasks=1 --cpus-per-task=24 --gres=gpu:4 --time=00:40:00
+bash scripts/pretrain_135m.sh --profile --experiment e0 --gpus 4 --out runs/s135/profile-e0
+# В уже выделенном 20-часовом слоте используйте --run с отдельной директорией.
+# bash scripts/pretrain_135m.sh --run --experiment e0 --gpus 4 --out runs/s135/e0
+exit
+```
+
+`profile.json` содержит число наблюдений при каждом K, throughput по самому медленному rank и peak allocated/reserved VRAM, время подготовки и прогрева. Замер update исключает периодические dev и checkpoint, для которых оставлен резерв. В 20-часовом слоте 85% дают 61 200 секунд. Для 3B нужно около 49 020 входных токенов/с на узел, для 8B — 130 720, для 10.62B — 173 540. Это требуемые скорости. Профиль показывает достижимые целые шаги и остаток для следующей аллокации. Бюджет и LR сохраняются при продолжении.
+
+Далее `--submit` отправляет одну задачу на один узел с одним `srun`-процессом, который поднимает один `torchrun` на `--gpus` rank. `--minutes` задаёт длительность (по умолчанию 1200). `--partition` и `--gres` поддерживают настройки кластера, например `--gres gpu:a100` при типизированных GRES. На заданном сервере используется нетипизированный `gpu`. Каждый пример ниже — отдельная задача. На сервере запускайте GPU-команды через Slurm.
+
+```bash
+bash scripts/pretrain_135m.sh --submit --experiment e0 --gpus 4 --out runs/s135/e0
+bash scripts/pretrain_135m.sh --submit --resume --experiment e0 --gpus 4 --out runs/s135/e0
+bash scripts/pretrain_135m.sh --submit --experiment e3 --gpus 4 --out runs/s135/e3 -- training.micro_batch_sequences=2
+bash scripts/pretrain_135m.sh --submit --experiment e4 --gpus 1 --out runs/s135/e4-100m -- training.target_input_tokens=100000000
+```
+
+На собственной GPU-машине без Slurm эквивалентный запуск можно выполнить локальным `torchrun` с явным `training.require_slurm=false` и своим `FBT_PYTHON`, например `$PWD/.venv/bin/python`. Для одной GPU используйте `--nproc-per-node=1 training.world_size=1`.
+
+```bash
+"$FBT_PYTHON" -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m fbt_kv.cli --config-name scratch135 action=train experiment=e0 out=runs/s135/local-e0 \
+  training.world_size=4 training.require_slurm=false
+```
+
+Каждые 250 шагов сохраняется атомарный `resume.pt`. Слоты Slurm посылают сигнал перед дедлайном, а тренер заканчивает уже начатый optimizer update. Прерванный прогон имеет статус `partial`. `resume.pt` сохраняет FP32, optimizer, RNG всех rank, LR horizon и следующее окно. `time_cap.pt` доступен для оценки частичного прогона, `equal_tokens.pt` — при достижении цели. Возобновляйте из исходной директории с теми же данными, геометрией batch и расписанием. Временно уменьшенный `training.stop_after_steps` для проверки можно убрать при resume. Scratch snapshots занимают около 0.5 GB каждый, resume с состояниями AdamW — около 1.5 GB.
+
+### Метрики, отдельная оценка и smoke
+
+```bash
+squeue -u "$USER"
+tail -F runs/s135/e0/metrics.jsonl
+jq -c 'select(.dev != null) | {optimizer_step,dev}' runs/s135/e0/metrics.jsonl | tail -1
+"${FBT[@]}" action=report report_root=runs/s135/e0 out=runs/s135/summary-e0
+```
+
+Rank 0 пишет одну строку JSONL после обновления. В ней есть train NLL, входные и целевые токены, сумма `K×B` для forward без пересчётов checkpointing, уникальные позиции и доля корпуса, LR по группам, grad norm/clipping, gates, elapsed, GPU-hours, скорость узла и peak VRAM. Значение `flops` оставлено пустым. Dev каждые 500 шагов и в конце использует одинаковый поток примерно 1.57M targets. E0/E1 логируют `parallel_K1`, E2–E4 — `parallel_K4` и `exact` на фиксированных двух окнах. Результаты отдельных rank агрегируются по `nll_sum/target_tokens`. Slurm лог сохраняется в `runs/s135/<run>/slurm/<job>.log`.
+
+Ниже — отдельная оценка и KV benchmark внутри выделенного GPU-слота либо через `srun` с выделением GPU. Модель собирается из сохранённой архитектуры со строгой загрузкой checkpoint. Каталог `assets.path` можно перенести и указать новое местоположение. Для проверки CPU на коротком T добавьте `training.device=cpu inference.dtype=fp32 inference.override_backend=true model.attention_backend=dense`.
+
+```bash
+srun --nodes=1 --ntasks=1 --gres=gpu:1 "${FBT[@]}" action=evaluate experiment=e0 \
+  inference.checkpoint=runs/s135/e0/equal_tokens.pt inference.split=test inference.mode=parallel inference.k=1 out=runs/s135/eval-e0
+srun --nodes=1 --ntasks=1 --gres=gpu:1 "${FBT[@]}" action=evaluate experiment=e3 \
+  inference.checkpoint=runs/s135/e3/equal_tokens.pt inference.split=test inference.mode=exact inference.limit=2 out=runs/s135/eval-e3-exact
+srun --nodes=1 --ntasks=1 --gres=gpu:1 "${FBT[@]}" action=evaluate experiment=e3 \
+  inference.checkpoint=runs/s135/e3/equal_tokens.pt data.diagnostic_dir=data/diagnostics/scratch135 \
+  inference.suite=synthetic inference.mode=exact inference.limit=16 inference.greedy_limit=4 out=runs/s135/eval-e3-retrieval
+srun --nodes=1 --ntasks=1 --gres=gpu:1 "${FBT[@]}" action=benchmark experiment=e3 \
+  inference.checkpoint=runs/s135/e3/equal_tokens.pt inference.mode=parallel inference.k=4 out=runs/s135/bench-e3
+srun --nodes=1 --ntasks=1 --gres=gpu:1 "${FBT[@]}" action=generate experiment=e3 \
+  inference.checkpoint=runs/s135/e3/equal_tokens.pt 'inference.prompt=Once upon a time'
+```
+
+Сопоставляйте test результаты при одинаковых `inference.split`, `inference.limit`, длине, методе и `K`. `inference.suite=pg19` использует отдельный набор PG-19. Для feedback результаты полного parallel K=4 и небольшой exact выборки целесообразно хранить отдельно.
+
+```bash
+# CPU тесты, включая FP32 parity и двухпроцессный Gloo с resume.
+OMP_NUM_THREADS=1 "$FBT_PYTHON" -m pytest -q -m 'not cuda'
+# Опционально на GPU. Проверяет 9Q/3KV и один BF16 update при T=2048 у E0/E3/E4.
+export FBT_S135_ASSETS="$PWD/data/assets/scratch135" FBT_REAL_S135_GPU=1
+srun --nodes=1 --ntasks=1 --cpus-per-task=6 --gres=gpu:1 --time=00:15:00 \
+  "$FBT_PYTHON" -m pytest -q -s -m cuda -k 'flash_attention or scratch135'
+
+# Короткий CPU/Gloo CLI smoke. Достаточно небольшого JSONL или первых документов локального FineWeb-Edu.
+SMOKE=(data.prepared_dir=runs/s135/smoke-data data.dev_input_tokens=16 training.target_input_tokens=32
+       training.seq_len=8 training.global_batch_sequences=2 training.micro_batch_sequences=1
+       training.world_size=2 training.device=cpu training.dtype=fp32 model.attention_backend=dense
+       model.checkpoint_layers=false 'training.checkpoint_fractions=[1.0]')
+"${FBT[@]}" action=prepare_data "${SMOKE[@]}" data.fineweb="$FINEWEB" data.fineweb_revision="$DATA_REV"
+DDP=("$FBT_PYTHON" -m torch.distributed.run --standalone --nproc-per-node=2 -m fbt_kv.cli --config-name scratch135)
+OMP_NUM_THREADS=1 "${DDP[@]}" action=train "${SMOKE[@]}" out=runs/s135/ddp-smoke training.stop_after_steps=1
+OMP_NUM_THREADS=1 "${DDP[@]}" action=train "${SMOKE[@]}" out=runs/s135/ddp-smoke training.resume=runs/s135/ddp-smoke/resume.pt
+```
