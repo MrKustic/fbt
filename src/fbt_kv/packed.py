@@ -3,6 +3,7 @@
 import hashlib
 import json
 import random
+import shutil
 import sqlite3
 import tempfile
 from bisect import bisect_right
@@ -102,7 +103,6 @@ def _targets(config):
 def _tokenize(config, paths, writers, targets, tokenizer, db, eos):
     batch = []
     scanned = duplicates = 0
-    db.execute("CREATE TABLE documents (hash BLOB PRIMARY KEY) WITHOUT ROWID")
 
     def flush_batch():
         selected = [(split, text, checksum) for split, text, checksum in batch
@@ -141,6 +141,26 @@ def _tokenize(config, paths, writers, targets, tokenizer, db, eos):
     return scanned, duplicates
 
 
+def _excluded_corpus(config, assets):
+    root = Path(config.data.exclude_train_dir)
+    path = root / MANIFEST
+    manifest = _manifest(path)
+    check_identity(manifest, assets)
+    if (manifest["length"] != config.training.seq_len or manifest["seed"] != config.data.seed
+            or manifest["fineweb_revision"] != config.data.fineweb_revision):
+        raise ValueError("Parent corpus length, seed or FineWeb revision differs")
+    _verify_document_split(root, "train", manifest["sets"]["train"])
+    return manifest, digest(path)
+
+
+def _exclude_documents(db, path):
+    with path.open("rb") as stream:
+        while raw := stream.read(32 * 65536):
+            db.executemany("INSERT INTO documents VALUES (?)",
+                           ((raw[i:i + 32],) for i in range(0, len(raw), 32)))
+    db.commit()
+
+
 def prepare_packed(config):
     cfg = config.data
     assets = verify_assets(config.assets)
@@ -159,20 +179,43 @@ def prepare_packed(config):
     if not paths:
         raise ValueError(f"No FineWeb-Edu document shards found at {cfg.fineweb}")
     random.Random(cfg.seed).shuffle(paths)
+    parent_hash = None
+    held_out = {}
+    if cfg.exclude_train_dir:
+        parent, parent_hash = _excluded_corpus(config, assets)
+        parent_root = Path(cfg.exclude_train_dir)
+        for split, target in targets.items():
+            if split == "train":
+                continue
+            entry = parent["sets"].get(split)
+            if not entry or entry["input_tokens"] < target:
+                raise ValueError(f"Parent corpus lacks sufficient {split} data")
+            held_out[split] = entry
     tokenizer = tokenizer_at(config.assets.path)
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".fbt-packed-", dir=root.parent) as temp:
         stage = Path(temp) / "corpus"
         stage.mkdir()
+        for split, entry in held_out.items():
+            _verify_document_split(parent_root, split, entry)
+            shutil.copyfile(parent_root / entry["document_hashes_file"], stage / entry["document_hashes_file"])
+            for path, _, count, checksum in _checked_shards(parent_root, entry, config.training.seq_len):
+                _verify_shard(path, count, checksum, assets["architecture"]["vocab_size"])
+                shutil.copyfile(path, stage / path.name)
+        to_pack = {split: target for split, target in targets.items() if split not in held_out}
         vocab_size = assets["architecture"]["vocab_size"]
         with ExitStack() as stack:
             writers = {split: StreamWriter(stage, split, cfg.shard_ids, vocab_size,
                                            stack.enter_context((stage / f"{split}-documents.sha256").open("wb")))
-                       for split in targets}
+                       for split in to_pack}
             dedup = stack.enter_context(closing(sqlite3.connect(Path(temp) / "documents.sqlite3")))
-            scanned, duplicates = _tokenize(config, paths, writers, targets, tokenizer, dedup, assets["eos_token_id"])
+            dedup.execute("CREATE TABLE documents (hash BLOB PRIMARY KEY) WITHOUT ROWID")
+            if parent_hash:
+                _exclude_documents(dedup, parent_root / parent["sets"]["train"]["document_hashes_file"])
+            scanned, duplicates = _tokenize(config, paths, writers, to_pack, tokenizer, dedup, assets["eos_token_id"])
             length = config.training.seq_len
             entries = {split: writer.finish(length) for split, writer in writers.items()}
+            entries.update(held_out)
         for split, target in targets.items():
             actual = entries[split]["input_tokens"]
             if actual < target:
@@ -188,6 +231,8 @@ def prepare_packed(config):
                     "eos_token_id": assets["eos_token_id"], "vocab_size": vocab_size, "dtype": "<u2",
                     "preparation_budget": asdict(budget_for(config.training)), "requested_split_positions": targets,
                     "scanned_documents": scanned, "skipped_duplicates": duplicates, "sets": entries}
+        if parent_hash:
+            manifest["excluded_train_manifest_sha256"] = parent_hash
         write_json(stage / MANIFEST, manifest)
         stage.rename(root)
     return root
@@ -258,6 +303,13 @@ def verify_packed(config, assets=None):
     manifest = _manifest(root / MANIFEST)
     check_identity(manifest, assets)
     length = config.training.seq_len
+    if config.data.exclude_train_dir:
+        parent, parent_hash = _excluded_corpus(config, assets)
+        if manifest.get("excluded_train_manifest_sha256") != parent_hash:
+            raise ValueError("Prepared data does not exclude the requested parent training corpus")
+        for split in ("dev", "test"):
+            if split in manifest["sets"] and parent["sets"].get(split) != manifest["sets"][split]:
+                raise ValueError(f"Parent and continuation {split} sets differ")
     if (length != manifest["length"] or manifest["eos_token_id"] != assets["eos_token_id"]
             or manifest["vocab_size"] != assets["architecture"]["vocab_size"] or manifest["seed"] != config.data.seed):
         raise ValueError("Scratch corpus length, EOS, vocabulary size or data seed differs from the configuration")

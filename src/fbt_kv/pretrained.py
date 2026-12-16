@@ -91,7 +91,43 @@ def make_llama(cfg):
     return model
 
 
-def build_model(config, weights=None, *, scratch_identity=None):
+def load_e0_checkpoint(path, assets, parent_manifest_hash=None):
+    """Validate a completed scratch E0 run before transferring its backbone."""
+    path = Path(path)
+    if path.name != "equal_tokens.pt" or not path.is_file():
+        raise ValueError(f"Expected completed E0 equal_tokens.pt at {path}")
+    status = json.loads((path.parent / "status.json").read_text())
+    if status["status"] != "success":
+        raise ValueError(f"Base E0 has status {status['status']}; complete it before starting variants")
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    meta = payload["meta"]
+    source = OmegaConf.create(payload["config"])
+    from .config import validate_experiment
+
+    validate_experiment(source)
+    if (not is_scratch(source) or source.experiment.id != "E0" or source.model.tiny
+            or meta.get("profile") != "scratch135" or meta.get("experiment") != "E0"
+            or meta.get("training_status") != "success" or meta["identity"]["assets"] != assets):
+        raise ValueError("Expected a complete scratch135 E0 with identical architecture and tokenizer")
+    if (status["run_id"] != meta["run_id"] or status["optimizer_step"] != meta["step"]
+            or meta["step"] != meta["budget"]["steps"]
+            or status["input_tokens_seen"] != meta["input_tokens_seen"]
+            or meta["input_tokens_seen"] != meta["budget"]["effective"]
+            or meta["target_input_tokens"] != meta["input_tokens_seen"]):
+        raise ValueError("E0 status, step or token budget disagrees with snapshot")
+    if parent_manifest_hash and meta["train_manifest_sha256"] != parent_manifest_hash:
+        raise ValueError("The continuation dataset excluded a different E0 training corpus")
+    weights = payload["weights"]
+    if not weights or any(not name.startswith("llama.") for name in weights):
+        raise ValueError("E0 snapshot must contain only Llama backbone weights")
+    backbone = {name.removeprefix("llama."): tensor for name, tensor in weights.items()}
+    if not torch.equal(backbone["lm_head.weight"], backbone["model.embed_tokens.weight"]):
+        raise ValueError("Base E0 head and embedding disagree")
+    origin = {key: meta[key] for key in ("checkpoint_id", "step", "input_tokens_seen", "train_manifest_sha256")}
+    return backbone, {**origin, "sha256": digest(path)}
+
+
+def build_model(config, weights=None, *, scratch_identity=None, initial_backbone=None):
     settings = config.model
     scratch = is_scratch(config)
     if scratch:
@@ -101,6 +137,10 @@ def build_model(config, weights=None, *, scratch_identity=None):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(config.training.seed)
         llama = make_scratch_llama(identity["architecture"]) if scratch else make_llama(settings)
+    if initial_backbone is not None:
+        if not scratch or weights is not None:
+            raise ValueError("A base E0 backbone is only valid for a fresh scratch135 variant")
+        llama.load_state_dict(initial_backbone, strict=True)
     model = HybridFBT(
         llama, seed=config.training.seed, global_layers_1based=settings.global_layers_1based,
         local_window=settings.local_window, feedback_mode=settings.feedback_mode,

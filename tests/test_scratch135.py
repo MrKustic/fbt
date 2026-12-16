@@ -20,7 +20,7 @@ from fbt_kv.config import validate
 from fbt_kv.data import rank_ids
 from fbt_kv.evaluate import evaluate, greedy_ids, load_inference_model
 from fbt_kv.packed import MANIFEST, PackedCorpus, document_split, prepare_packed, verify_packed
-from fbt_kv.pretrained import build_model
+from fbt_kv.pretrained import build_model, load_e0_checkpoint
 from fbt_kv.train import train
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -397,3 +397,55 @@ def test_arrow_records_support_stream_and_file(tmp_path):
         with writer(str(path), batch.schema) as stream:
             stream.write_batch(batch)
         assert list(_records(path)) == [(1, "first"), (2, "second")]
+
+
+def test_fresh_variants_from_completed_e0(tmp_path, monkeypatch):
+    _reduced_geometry(monkeypatch)
+    cfg, _ = _fixture_corpus(tmp_path, "e0")
+    cfg.training.target_input_tokens = 16
+    parent_data = prepare_packed(cfg)
+    base = tmp_path / "base"
+    cfg.out = str(base)
+    train(cfg)
+    checkpoint = base / "equal_tokens.pt"
+    source = torch.load(checkpoint, weights_only=True)
+    assets = scratch_assets.verify_assets(cfg.assets)
+    parent_hash = source["meta"]["train_manifest_sha256"]
+    with pytest.raises(ValueError, match="different E0"):
+        load_e0_checkpoint(checkpoint, assets, "wrong")
+    status = (base / "status.json").read_text()
+    (base / "status.json").write_text(json.dumps({"status": "partial"}))
+    with pytest.raises(ValueError, match="partial"):
+        load_e0_checkpoint(checkpoint, assets)
+    (base / "status.json").write_text(status)
+    cfg.data.exclude_train_dir = str(parent_data)
+    cfg.data.prepared_dir = str(tmp_path / "fresh")
+    with pytest.raises(ValueError, match="Insufficient train corpus"):
+        prepare_packed(cfg)
+    text = _text_for("train", "unseen document " * 6)
+    with Path(cfg.data.fineweb).open("a") as stream:
+        stream.write(json.dumps({"text": text}) + "\n")
+    fresh = prepare_packed(cfg)
+    manifest = verify_packed(cfg)
+    assert manifest["excluded_train_manifest_sha256"] == parent_hash
+    assert (fresh / "train-documents.sha256").read_bytes() == hashlib.sha256(text.encode()).digest()
+    for split in ("dev", "test"):
+        assert (fresh / f"{split}-000000.u16").read_bytes() == (parent_data / f"{split}-000000.u16").read_bytes()
+    cfg.training.init_checkpoint = str(checkpoint)
+    backbone, origin = load_e0_checkpoint(checkpoint, assets, parent_hash)
+    for i in range(5):
+        cfg.experiment = scratch_config(f"e{i}").experiment
+        model = build_model(cfg, initial_backbone=backbone)
+        model.assert_tied()
+        for key, tensor in model.llama.state_dict().items():
+            assert torch.equal(tensor, source["weights"]["llama." + key])
+        assert bool(list(model.feedback.parameters())) == (i >= 2)
+    cfg.out = str(tmp_path / "variant")
+    train(cfg, stop_after_steps=1)
+    cfg.training.resume = str(Path(cfg.out) / "resume.pt")
+    train(cfg)
+    result = torch.load(Path(cfg.out) / "equal_tokens.pt", weights_only=True)
+    assert result["meta"]["identity"]["initialization"]["parent"] == origin
+    assert result["meta"]["run_id"] != source["meta"]["run_id"]
+    assert result["meta"]["input_tokens_seen"] == 16
+    assert [row["sample_index_start"] for row in _rows(Path(cfg.out) / "metrics.jsonl")] == [0, 2]

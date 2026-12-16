@@ -25,7 +25,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from .config import is_scratch, save_config, training_protocol, validate, validate_experiment
 from .data import Corpus, append_jsonl, rank_ids, write_json
-from .pretrained import asset_manifest, build_model, digest
+from .pretrained import asset_manifest, build_model, digest, load_e0_checkpoint
 
 
 def k_for_step(step, seed, mode, fixed=None, k3_per_block=1):
@@ -290,6 +290,7 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
     validate_experiment(config)
     seed_all(cfg.seed, device)
     runtime = _profile_runtime(device)
+    initial_backbone = None
     if scratch:
         from .budget import budget_for, schedule_for
         from .packed import PackedCorpus, verify_packed
@@ -317,6 +318,14 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
         budget.require(len(corpus))
         protocol = protocol_for(config, budget)
         model_identity = {"assets": assets, "initialization": initialization(assets, cfg.seed)}
+        if cfg.init_checkpoint:
+            initial_backbone, origin = load_e0_checkpoint(
+                cfg.init_checkpoint, assets, corpus.manifest.get("excluded_train_manifest_sha256")
+            )
+            model_identity["initialization"] = {
+                "scheme": "strict E0 backbone transfer", "parent": origin, "feedback_seed": cfg.seed,
+            }
+            protocol["parent"] = origin
     else:
         corpus = Corpus(config.data.prepared_dir)
         assets = {"revision": "tiny-random"} if config.model.tiny else asset_manifest(config.model.local_model_path)
@@ -354,7 +363,9 @@ def _train(config, device, world, rank, out, interrupts, stop_after_steps):
         raise ValueError("Scratch run already reached its input-token budget")
     if scratch:
         saved_assets = resume["signature"]["identity"]["assets"] if resume else assets
-        model = build_model(config, weights=resume["weights"] if resume else None, scratch_identity=saved_assets)
+        model = build_model(config, weights=resume["weights"] if resume else None, scratch_identity=saved_assets,
+                            initial_backbone=None if resume else initial_backbone)
+        del initial_backbone
     else:
         model = build_model(config, weights=resume["weights"] if resume else None)
     model = model.to(device)

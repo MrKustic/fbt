@@ -15,6 +15,7 @@ model:
   global_layers_1based: ${experiment.scratch_global_layers}
 
 training:
+  init_checkpoint: null
   world_size: 4
   require_slurm: true
   global_batch_sequences: 128
@@ -36,6 +37,7 @@ training:
   profile_warmup_steps: 10
 
 data:
+  exclude_train_dir: null
   prepared_dir: data/prepared/scratch135
   dev_input_tokens: 1572864
   test_input_tokens: 0

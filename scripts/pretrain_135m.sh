@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat <<'HELP'
 Usage: pretrain_135m.sh --check|--dry-run|--profile|--run|--submit
-  [--resume] [--experiment e0..e4] [--gpus 1|4] [--out DIR]
+  [--resume] [--experiment e0..e4] [--gpus 1|2|4] [--out DIR]
   [--minutes 1200] [--gres gpu] [--partition NAME] [-- HYDRA_OVERRIDES...]
 --profile and --run use an existing Slurm allocation.
 HELP
@@ -43,7 +43,7 @@ while (($#)); do
   esac
 done
 case "$experiment" in e0|e1|e2|e3|e4) ;; *) printf 'Select e0..e4\n' >&2; exit 2 ;; esac
-case "$gpus" in 1|4) ;; *) printf 'Select 1 or 4 GPUs\n' >&2; exit 2 ;; esac
+case "$gpus" in 1|2|4) ;; *) printf 'Select 1, 2 or 4 GPUs\n' >&2; exit 2 ;; esac
 if [[ ! "$minutes" =~ ^[1-9][0-9]*$ ]]; then printf 'Select positive minutes\n' >&2; exit 2; fi
 
 extra=("$@")
@@ -76,7 +76,7 @@ worker=(bash "$launcher" --worker --experiment "$experiment" --gpus "$gpus" --ou
 if [[ "$resume" == 1 ]]; then worker+=(--resume); fi
 worker+=(-- "${extra[@]}")
 printf -v wrapped '%q ' exec "${worker[@]}"
-submit=(sbatch "${allocation[@]}" "--time=$minutes" --signal=B:USR1@240
+submit=(sbatch "${allocation[@]}" "--mem=${FBT_MEM:-64G}" "--time=$minutes" --signal=B:USR1@240
   "--job-name=s135-$experiment" "--chdir=$repo" "--output=$out/slurm/%j.log" "--wrap=$wrapped")
 
 if [[ "$mode" == --check || "$mode" == --dry-run || "$mode" == --submit ]]; then

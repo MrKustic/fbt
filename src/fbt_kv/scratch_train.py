@@ -45,6 +45,11 @@ def preflight(config):
 
     assets = verify_assets(config.assets)
     manifest = verify_packed(config, assets)
+    if config.training.init_checkpoint:
+        from .pretrained import load_e0_checkpoint
+        _, origin = load_e0_checkpoint(config.training.init_checkpoint, assets,
+                                       manifest.get("excluded_train_manifest_sha256"))
+        print(json.dumps({"parent": origin}))
     budget = budget_for(config.training)
     cfg = config.training
     seconds = cfg.max_wall_seconds * 0.85
